@@ -2,12 +2,14 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0; defaults to Cargo.toml version)"
+        description: "Release tag (e.g. v0.2.0; defaults to v<major>.<minor>.<run_number>)"
         required: false
         type: string
       prerelease:
@@ -18,6 +20,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   prepare:
@@ -31,22 +37,29 @@ jobs:
       - id: meta
         shell: bash
         run: |
+          CARGO_VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          MAJOR_MINOR="$(echo "$CARGO_VER" | awk -F. '{print $1 "." $2}')"
+
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
             PRERELEASE="false"
             if [[ "$TAG" == *-* ]]; then
               PRERELEASE="true"
             fi
-          else
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             INPUT_TAG="${{ inputs.tag }}"
             if [[ -n "$INPUT_TAG" ]]; then
               TAG="$INPUT_TAG"
             else
-              CARGO_VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-              TAG="v${CARGO_VER}"
+              TAG="v${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
             fi
             PRERELEASE="${{ inputs.prerelease }}"
+          else
+            # Automatic release on commit to main
+            TAG="v${MAJOR_MINOR}.${GITHUB_RUN_NUMBER}"
+            PRERELEASE="false"
           fi
+
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -59,6 +72,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Stamp build version in Cargo.toml
+        shell: pwsh
+        run: |
+          $v = "${{ needs.prepare.outputs.version }}"
+          $content = Get-Content -Raw Cargo.toml
+          $updated = ([regex]'(?m)^version = ".*"').Replace($content, "version = `"$v`"", 1)
+          Set-Content -NoNewline Cargo.toml $updated
       - name: Build Windows release binaries
         shell: pwsh
         run: |
@@ -86,6 +106,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Stamp build version in Cargo.toml
+        run: |
+          sed -i -E "0,/^version = \".*\"/s//version = \"${{ needs.prepare.outputs.version }}\"/" Cargo.toml
       - name: Install Linux build and packaging dependencies
         run: |
           sudo apt-get update
@@ -123,6 +146,13 @@ jobs:
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - name: Stamp build version in Cargo.toml
+        run: |
+          python3 -c '
+          import re, pathlib
+          p = pathlib.Path("Cargo.toml")
+          p.write_text(re.sub(r"^version = \".*\"", "version = \"${{ needs.prepare.outputs.version }}\"", p.read_text(), count=1, flags=re.M))
+          '
       - name: Build macOS Apple Silicon release binaries
         run: |
           cargo build --release --target aarch64-apple-darwin -p deckpad-gui -p deckpad-daemon -p deckpad-cli
@@ -158,11 +188,14 @@ jobs:
           EXTRA_ARGS=()
           if [[ "$PRERELEASE" == "true" ]]; then
             EXTRA_ARGS+=(--prerelease)
+          else
+            EXTRA_ARGS+=(--latest)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-artifacts/* --clobber
           else
             gh release create "$TAG" release-artifacts/* \
+              --target "${GITHUB_SHA}" \
               --title "DeckPad ${TAG}" \
               --generate-notes \
               "${EXTRA_ARGS[@]}"
