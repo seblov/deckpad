@@ -15,7 +15,7 @@
       import/export, and an optional headless background daemon.
     </p>
   </description>
-  <launchable type="desktop-id">deckpad.desktop</launchable>
+  <launchable type="desktop-id">dev.seblov.deckpad.desktop</launchable>
   <url type="homepage">https://github.com/seblov</url>
   <content_rating type="oars-1.1" />
 </component>

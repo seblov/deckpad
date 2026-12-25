@@ -27,13 +27,13 @@ for bin in deckpad-gui deckpad-daemon deckpad-cli; do
   fi
 done
 
-install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.desktop" "$APPDIR/deckpad.desktop"
-install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.desktop" "$APPDIR/usr/share/applications/deckpad.desktop"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.desktop" "$APPDIR/dev.seblov.deckpad.desktop"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.desktop" "$APPDIR/usr/share/applications/dev.seblov.deckpad.desktop"
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.png" "$APPDIR/deckpad.png"
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.png" "$APPDIR/.DirIcon"
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/deckpad.png"
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/deckpad.svg"
-install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.appdata.xml" "$APPDIR/usr/share/metainfo/deckpad.appdata.xml"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.appdata.xml" "$APPDIR/usr/share/metainfo/dev.seblov.deckpad.appdata.xml"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
