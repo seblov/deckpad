@@ -75,6 +75,7 @@ impl CpalBackend {
     /// Stop and release the active speaker output stream, if any.
     pub fn stop_playback_stream(&mut self) {
         self.output_stream = None;
+        self.running = false;
     }
 
     pub fn is_playback_stream_active(&self) -> bool {
@@ -177,14 +178,26 @@ fn find_output_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, Aud
     let devices = host
         .output_devices()
         .map_err(|err| AudioError::Backend(format!("failed to enumerate output devices: {err}")))?;
-    let lowered = name.to_lowercase();
+    let requested = name.trim();
+    let requested_id = requested.strip_suffix(":output").unwrap_or(requested);
+    let lowered = requested.to_lowercase();
+    let lowered_id = requested_id.to_lowercase();
     let mut case_insensitive_match = None;
     for device in devices {
         let device_name = device.to_string();
-        if device_name == name || device_name.trim() == name {
+        let device_id = device.id().ok().map(|id| id.to_string());
+        if device_name == name
+            || device_name.trim() == requested
+            || device_id.as_deref() == Some(requested_id)
+        {
             return Ok(device);
         }
-        if case_insensitive_match.is_none() && device_name.trim().to_lowercase() == lowered {
+        if case_insensitive_match.is_none()
+            && (device_name.trim().to_lowercase() == lowered
+                || device_id
+                    .as_deref()
+                    .is_some_and(|id| id.to_lowercase() == lowered_id))
+        {
             case_insensitive_match = Some(device);
         }
     }
@@ -491,6 +504,37 @@ mod tests {
         }
         assert!(!backend.is_playback_stream_active());
         assert!(!backend.is_running());
+    }
+
+    #[test]
+    fn starts_default_playback_stream_when_output_device_available() {
+        let host = cpal::default_host();
+        let Some(default_output) = host.default_output_device() else {
+            return;
+        };
+        let default_name = default_output.to_string();
+        let mut backend = CpalBackend::new();
+        let engine = Arc::new(Mutex::new(PlaybackEngine::new(
+            crate::playback::PlaybackConfig::default(),
+        )));
+        backend
+            .start_playback_stream(Arc::clone(&engine))
+            .unwrap_or_else(|err| {
+                panic!("default output {default_name:?} failed to open stream: {err}")
+            });
+        assert!(backend.is_playback_stream_active());
+        assert!(backend.is_running());
+        backend.stop_playback_stream();
+        assert!(!backend.is_playback_stream_active());
+        assert!(!backend.is_running());
+
+        backend
+            .start_playback_stream_for_device(Arc::clone(&engine), Some(&default_name))
+            .unwrap_or_else(|err| {
+                panic!("named output {default_name:?} failed to open stream: {err}")
+            });
+        assert!(backend.is_playback_stream_active());
+        backend.stop_playback_stream();
     }
 
     #[test]

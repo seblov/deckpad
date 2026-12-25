@@ -205,7 +205,7 @@ impl DeckPadApp {
         let is_virtual = self.is_virtual_deck_selected();
         let (rows, cols) = self.selected_deck_grid();
         let (rows, cols) = (usize::from(rows), usize::from(cols));
-        ui.horizontal_centered(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
             section_heading(ui, "Deck keys");
             ui.label(
@@ -849,4 +849,114 @@ fn action_dropdown(
             }
         });
     chosen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::DeckPadApp;
+    use crate::theme;
+    use deckpad_core::deck::DeckDeviceKind;
+    use eframe::egui::{Event, Modifiers, PointerButton, RawInput};
+
+    fn render(ctx: &egui::Context, input: RawInput, app: &mut DeckPadApp) {
+        let mut output = ctx.run_ui(input, |ui| app.ui_deck_grid(ui));
+        output.textures_delta.clear();
+    }
+
+    fn xl_app() -> DeckPadApp {
+        let mut app = DeckPadApp::new_headless();
+        app.apply_physical_decks(
+            vec![PhysicalDeckInfo {
+                id: "deck-xl".into(),
+                name: "Stream Deck XL".into(),
+                kind: DeckDeviceKind::ElgatoXl,
+                serial: Some("XL123".into()),
+                rows: 4,
+                cols: 8,
+                brightness: 100,
+            }],
+            false,
+        );
+        app.select_physical_deck(Some("deck-xl"));
+        assert_eq!(app.selected_deck_grid(), (4, 8));
+        app
+    }
+
+    #[test]
+    fn xl_deck_grid_allocates_clickable_keys_below_header() {
+        let mut app = xl_app();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        render(&ctx, input.clone(), &mut app);
+        render(&ctx, input.clone(), &mut app);
+
+        let rects: Vec<Rect> = ctx
+            .interactive_rects_last_pass()
+            .into_iter()
+            .filter(|rect| rect.width() >= 44.0 && rect.height() >= 44.0)
+            .collect();
+        assert_eq!(
+            rects.len(),
+            32,
+            "expected 32 clickable key tiles, got {}: {rects:?}",
+            rects.len()
+        );
+        for rect in &rects {
+            assert!(
+                rect.top() > 30.0,
+                "key tile overlaps header: {rect:?}"
+            );
+        }
+        let mut xs: Vec<i32> = rects.iter().map(|r| r.center().x.round() as i32).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        assert_eq!(xs.len(), 8, "expected 8 key columns");
+        let mut ys: Vec<i32> = rects.iter().map(|r| r.center().y.round() as i32).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        assert_eq!(ys.len(), 4, "expected 4 key rows");
+
+        let mut ordered = rects.clone();
+        ordered.sort_by(|a, b| {
+            a.top()
+                .total_cmp(&b.top())
+                .then_with(|| a.left().total_cmp(&b.left()))
+        });
+        let pos = ordered[0].center();
+        let press = RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        render(&ctx, press, &mut app);
+        let release = RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        render(&ctx, release, &mut app);
+        assert_eq!(app.selected_key, Some(0), "clicking the first key selects it");
+    }
 }

@@ -171,7 +171,7 @@ impl DeckPadApp {
     }
 
     fn ui_soundboard_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
             let search_width = (ui.available_width() - 420.0).clamp(140.0, 280.0);
             theme::text_input(ui, &mut self.search, "Search sounds", search_width);
@@ -429,7 +429,7 @@ impl DeckPadApp {
         let mut playback_mode = self.playback_mode;
         let mut close_requested = false;
 
-        ui.horizontal_centered(|ui| {
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             section_heading(ui, "Clip editor");
             ui.add_sized(
@@ -872,11 +872,149 @@ fn draw_sound_row(
     if name_response.clicked() {
         action = Some(RowAction::Select);
     }
-    if theme::button_in_rect(ui, columns.play, "Play", ButtonKind::Secondary, true).clicked() {
+    if theme::button_in_rect(
+        ui,
+        columns.play,
+        ("sound_row_play", number),
+        "Play",
+        ButtonKind::Secondary,
+        true,
+    )
+    .clicked()
+    {
         action = Some(RowAction::Play);
     }
-    if theme::button_in_rect(ui, columns.edit, "Edit", ButtonKind::Secondary, true).clicked() {
+    if theme::button_in_rect(
+        ui,
+        columns.edit,
+        ("sound_row_edit", number),
+        "Edit",
+        ButtonKind::Secondary,
+        true,
+    )
+    .clicked()
+    {
         action = Some(RowAction::Edit);
     }
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    struct RowHarness {
+        ctx: egui::Context,
+        screen: Rect,
+        row_rects: Vec<Rect>,
+        row_width: f32,
+        actions: Vec<Option<RowAction>>,
+    }
+
+    impl RowHarness {
+        fn new(rows: usize, row_width: f32) -> Self {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let screen = Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(row_width + 40.0, 400.0),
+            );
+            let row_rects = (0..rows)
+                .map(|row| {
+                    Rect::from_min_size(
+                        egui::pos2(0.0, row as f32 * theme::TABLE_ROW_HEIGHT),
+                        Vec2::new(row_width, theme::TABLE_ROW_HEIGHT),
+                    )
+                })
+                .collect();
+            Self {
+                ctx,
+                screen,
+                row_rects,
+                row_width,
+                actions: vec![None; rows],
+            }
+        }
+
+        fn render(&mut self, events: Vec<Event>) {
+            self.actions.fill(None);
+            let input = RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            let row_rects = &self.row_rects;
+            let row_width = self.row_width;
+            let actions = &mut self.actions;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                for (row, row_rect) in row_rects.iter().enumerate() {
+                    actions[row] = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(*row_rect)
+                                .layout(Layout::top_down(Align::Min)),
+                            |ui| {
+                                draw_sound_row(
+                                    ui,
+                                    row_width,
+                                    row + 1,
+                                    &format!("Sound {}", row + 1),
+                                    "0:05",
+                                    "",
+                                    0.0,
+                                    false,
+                                    false,
+                                )
+                            },
+                        )
+                        .inner;
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        fn click(&mut self, pos: Pos2) -> Vec<Option<RowAction>> {
+            self.render(Vec::new());
+            self.render(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ]);
+            self.render(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                },
+            ]);
+            self.actions.clone()
+        }
+    }
+
+    #[test]
+    fn soundboard_row_play_and_edit_buttons_fire_distinct_actions() {
+        let mut harness = RowHarness::new(2, 760.0);
+        for row in 0..2 {
+            let columns = sound_columns(harness.row_rects[row]);
+            let play_actions = harness.click(columns.play.center());
+            assert_eq!(
+                play_actions[row],
+                Some(RowAction::Play),
+                "row {row} Play click, all actions: {play_actions:?}"
+            );
+            let edit_actions = harness.click(columns.edit.center());
+            assert_eq!(
+                edit_actions[row],
+                Some(RowAction::Edit),
+                "row {row} Edit click, all actions: {edit_actions:?}"
+            );
+        }
+    }
 }

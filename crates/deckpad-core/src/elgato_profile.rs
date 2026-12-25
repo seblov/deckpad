@@ -1,20 +1,25 @@
-//! Elgato Stream Deck `.sdProfile` / `ProfilesV2` reader and writer.
+//! Elgato Stream Deck `.sdProfile` / `ProfilesV2` / `.streamDeckProfile` reader and writer.
 //!
 //! Elgato's Stream Deck software stores user profiles on disk as `.sdProfile`
 //! directories containing a root `manifest.json` and per-page
-//! `Profiles/<page-uuid>/manifest.json` files. Importing these lets DeckPad
-//! display and execute a user's existing Stream Deck keys (including macros,
-//! hotkeys, app/URL launchers, media keys, folders, and multi-actions) while
-//! preserving third-party Elgato plugin actions untouched across export.
+//! `Profiles/<page-uuid>/manifest.json` files, and exports them as
+//! `.streamDeckProfile` ZIP archives wrapping a `.sdProfile` folder (or the
+//! manifest at the archive root). Importing these lets DeckPad display and
+//! execute a user's existing Stream Deck keys (including macros, hotkeys,
+//! app/URL launchers, media keys, folders, and multi-actions) while preserving
+//! third-party Elgato plugin actions untouched across export.
 
 use crate::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual, MediaKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Debug, Error)]
 pub enum ElgatoProfileError {
@@ -28,6 +33,8 @@ pub enum ElgatoProfileError {
     },
     #[error("profile directory does not contain manifest.json: {0}")]
     MissingManifest(PathBuf),
+    #[error("invalid Elgato profile archive: {0}")]
+    Zip(#[from] zip::result::ZipError),
 }
 
 /// Summary of one `.sdProfile` directory discovered on disk.
@@ -118,8 +125,155 @@ pub fn discover_elgato_profiles(profiles_root: &Path) -> Vec<ElgatoProfileSummar
     found
 }
 
-/// Import an Elgato `.sdProfile` directory into a DeckPad [`DeckProfile`].
-pub fn import_sd_profile(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfileError> {
+/// Import an Elgato profile into a DeckPad [`DeckProfile`].
+///
+/// Accepts a `.sdProfile` directory, a `manifest.json` path (imports its parent
+/// directory), or a `.streamDeckProfile` / `.zip` archive (or any file starting
+/// with the ZIP magic bytes).
+pub fn import_sd_profile(path: &Path) -> Result<DeckProfile, ElgatoProfileError> {
+    if path.is_dir() {
+        return import_sd_profile_dir(path);
+    }
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("manifest.json"))
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return import_sd_profile_dir(parent);
+    }
+    let is_archive = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("streamDeckProfile") || ext.eq_ignore_ascii_case("zip")
+    }) || has_zip_magic(path);
+    if is_archive {
+        return import_sd_profile_zip(path);
+    }
+    Err(ElgatoProfileError::MissingManifest(path.to_path_buf()))
+}
+
+fn has_zip_magic(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == *b"PK\x03\x04"
+}
+
+fn import_sd_profile_zip(archive_path: &Path) -> Result<DeckProfile, ElgatoProfileError> {
+    let temp_root = std::env::temp_dir().join(format!("deckpad-elgato-{}", Uuid::new_v4()));
+    fs::create_dir_all(&temp_root)?;
+    let result = (|| {
+        extract_zip(archive_path, &temp_root)?;
+        let root = find_sd_profile_root(&temp_root)
+            .ok_or_else(|| ElgatoProfileError::MissingManifest(temp_root.clone()))?;
+        let mut profile = import_sd_profile_dir(&root)?;
+        persist_extracted_icons(&mut profile, &temp_root)?;
+        Ok(profile)
+    })();
+    let _ = fs::remove_dir_all(&temp_root);
+    result
+}
+
+fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), ElgatoProfileError> {
+    let mut archive = ZipArchive::new(fs::File::open(archive_path)?)?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        // Skip entries with absolute paths or `..` components to prevent zip-slip.
+        let Some(relative) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = dest.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_sd_profile_root(extracted: &Path) -> Option<PathBuf> {
+    if extracted.join("manifest.json").is_file() {
+        return Some(extracted.to_path_buf());
+    }
+    let mut candidates: Vec<PathBuf> = fs::read_dir(extracted)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("manifest.json").is_file())
+        .collect();
+    candidates.sort_by_key(|path| {
+        let is_sd_profile = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sdProfile"));
+        (!is_sd_profile, path.clone())
+    });
+    candidates.into_iter().next()
+}
+
+/// Copy icons extracted from an archive into a persistent cache so imported
+/// key visuals do not point into the temporary extraction directory.
+fn persist_extracted_icons(
+    profile: &mut DeckProfile,
+    extracted_root: &Path,
+) -> Result<(), ElgatoProfileError> {
+    let cache_root = icon_cache_root().join(profile.id.to_string());
+    let canon_root = fs::canonicalize(extracted_root)?;
+    for page in &mut profile.pages {
+        for key in page.keys.values_mut() {
+            let Some(icon_path) = key.visual.icon_path.as_ref() else {
+                continue;
+            };
+            let Ok(src) = fs::canonicalize(icon_path) else {
+                continue;
+            };
+            if !src.starts_with(&canon_root) || !src.is_file() {
+                continue;
+            }
+            let Ok(relative) = src.strip_prefix(&canon_root) else {
+                continue;
+            };
+            let Some(tail) = relative
+                .components()
+                .map(|component| match component {
+                    Component::Normal(part) => Some(part.to_os_string()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            if tail.is_empty() {
+                continue;
+            }
+            let dest = tail
+                .iter()
+                .fold(cache_root.clone(), |path, part| path.join(part));
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dest)?;
+            key.visual.icon_path = Some(dest);
+        }
+    }
+    Ok(())
+}
+
+fn icon_cache_root() -> PathBuf {
+    crate::config::default_config_path()
+        .and_then(|path| path.parent().map(|dir| dir.join("elgato-icons")))
+        .unwrap_or_else(|| std::env::temp_dir().join("deckpad-elgato-icons"))
+}
+
+fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfileError> {
     let root_manifest = read_root_manifest(profile_dir)?;
     let name = root_manifest
         .name
@@ -144,6 +298,9 @@ pub fn import_sd_profile(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
 
     if let Some(pages) = &root_manifest.pages {
         for page_id in &pages.pages {
+            if !is_single_normal_component(page_id) {
+                continue;
+            }
             let candidate = profiles_subdir.join(page_id);
             if candidate.is_dir() {
                 page_dirs.push((page_id.clone(), candidate));
@@ -220,24 +377,103 @@ pub fn import_sd_profile(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
     })
 }
 
-/// Export a DeckPad [`DeckProfile`] into a valid Elgato `.sdProfile` directory.
+/// Export a DeckPad [`DeckProfile`] as an Elgato `.sdProfile` directory or
+/// `.streamDeckProfile` ZIP archive.
 ///
-/// If `dest_dir` does not end in `.sdProfile`, a `<profile-id>.sdProfile` folder is
-/// created inside `dest_dir`. Returns the created `.sdProfile` directory path.
+/// If `dest_path` ends in `.streamDeckProfile` or `.zip`, a ZIP archive
+/// containing `<profile-name>.sdProfile/...` is written at `dest_path`.
+/// Otherwise, if `dest_path` does not end in `.sdProfile`, a
+/// `<profile-id>.sdProfile` folder is created inside `dest_path`.
+/// Returns the created `.sdProfile` directory or archive path.
 pub fn export_sd_profile(
     profile: &DeckProfile,
-    dest_dir: &Path,
+    dest_path: &Path,
 ) -> Result<PathBuf, ElgatoProfileError> {
-    let profile_dir = if dest_dir
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("sdProfile"))
-    {
-        dest_dir.to_path_buf()
+    let ext = dest_path.extension().and_then(|e| e.to_str());
+    if ext.is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("streamDeckProfile") || ext.eq_ignore_ascii_case("zip")
+    }) {
+        return export_sd_profile_zip(profile, dest_path);
+    }
+    let profile_dir = if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("sdProfile")) {
+        dest_path.to_path_buf()
     } else {
-        dest_dir.join(format!("{}.sdProfile", profile.id))
+        dest_path.join(format!("{}.sdProfile", profile.id))
     };
+    export_sd_profile_dir(profile, &profile_dir)?;
+    Ok(profile_dir)
+}
 
+fn profile_folder_name(profile: &DeckProfile) -> String {
+    let cleaned: String = profile
+        .name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        format!("{}.sdProfile", profile.id)
+    } else {
+        format!("{cleaned}.sdProfile")
+    }
+}
+
+fn export_sd_profile_zip(
+    profile: &DeckProfile,
+    dest_zip: &Path,
+) -> Result<PathBuf, ElgatoProfileError> {
+    if let Some(parent) = dest_zip.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let temp_root = std::env::temp_dir().join(format!("deckpad-elgato-export-{}", Uuid::new_v4()));
+    let folder_name = profile_folder_name(profile);
+    let result = (|| {
+        let profile_dir = temp_root.join(&folder_name);
+        export_sd_profile_dir(profile, &profile_dir)?;
+        let mut writer = ZipWriter::new(fs::File::create(dest_zip)?);
+        let options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        add_dir_to_zip(&mut writer, &profile_dir, &folder_name, options)?;
+        writer.finish()?;
+        Ok(dest_zip.to_path_buf())
+    })();
+    let _ = fs::remove_dir_all(&temp_root);
+    result
+}
+
+fn add_dir_to_zip(
+    writer: &mut ZipWriter<fs::File>,
+    dir: &Path,
+    zip_prefix: &str,
+    options: SimpleFileOptions,
+) -> Result<(), ElgatoProfileError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = format!("{zip_prefix}/{}", entry.file_name().to_string_lossy());
+        if path.is_dir() {
+            add_dir_to_zip(writer, &path, &name, options)?;
+        } else {
+            writer.start_file(name, options)?;
+            let mut file = fs::File::open(&path)?;
+            std::io::copy(&mut file, writer)?;
+        }
+    }
+    Ok(())
+}
+
+fn export_sd_profile_dir(
+    profile: &DeckProfile,
+    profile_dir: &Path,
+) -> Result<(), ElgatoProfileError> {
     let profiles_subdir = profile_dir.join("Profiles");
     fs::create_dir_all(&profiles_subdir)?;
 
@@ -297,7 +533,7 @@ pub fn export_sd_profile(
     })?;
     fs::write(profile_dir.join("manifest.json"), root_json)?;
 
-    Ok(profile_dir)
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -424,6 +660,23 @@ pub fn format_elgato_coord(key_index: usize, cols: u8) -> String {
     format!("{col},{row}")
 }
 
+/// Reject absolute paths and parent traversal in manifest `Image` entries.
+fn is_safe_manifest_image_path(value: &str) -> bool {
+    !value.is_empty()
+        && !Path::new(value).components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+/// Elgato page IDs are directory names under `Profiles/`: require one normal component.
+fn is_single_normal_component(value: &str) -> bool {
+    let mut components = Path::new(value).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
 fn convert_elgato_action(entry: &ElgatoActionEntry, page_dir: &Path) -> DeckKey {
     let first_state = entry.states.first();
     let title = first_state
@@ -434,7 +687,7 @@ fn convert_elgato_action(entry: &ElgatoActionEntry, page_dir: &Path) -> DeckKey 
 
     let icon_path = first_state
         .map(|s| s.image.trim())
-        .filter(|img| !img.is_empty())
+        .filter(|img| is_safe_manifest_image_path(img))
         .map(|img| {
             let candidate = page_dir.join(img);
             if candidate.is_file() {
@@ -856,6 +1109,235 @@ mod tests {
         assert_eq!(reimported.pages[0].keys[&0].action, k0.action);
         assert_eq!(reimported.pages[0].keys[&8].action, k8.action);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_and_round_trips_streamdeckprofile_zip_archives() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("deckpad-elgato-zip-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let profile_uuid = "22222222-2222-2222-2222-222222222222";
+        let page_id = "11111111-1111-1111-1111-111111111111";
+        let root_manifest = r#"{
+            "Device": { "Model": "20GAT9901", "UUID": "XL-1" },
+            "Name": "Streaming XL",
+            "Pages": { "Current": "11111111-1111-1111-1111-111111111111", "Pages": ["11111111-1111-1111-1111-111111111111"] },
+            "Version": "2.0"
+        }"#;
+        let page_manifest = r#"{
+            "Controllers": [{
+                "Type": "Keypad",
+                "Actions": {
+                    "0,0": {
+                        "UUID": "com.elgato.streamdeck.system.hotkey",
+                        "Name": "Hotkey",
+                        "Settings": { "chord": "Ctrl+Shift+M" },
+                        "States": [{ "Title": "Mute Macro", "Image": "icon.png" }]
+                    },
+                    "0,1": {
+                        "UUID": "com.elgato.wavelink.mute",
+                        "Name": "Wave Link Mute",
+                        "Settings": { "channel": "Game" },
+                        "States": [{ "Title": "Game Mute" }]
+                    }
+                }
+            }]
+        }"#;
+        let options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        // Elgato-style archive: `<UUID>.sdProfile/` root directory.
+        let archive_path = dir.join("Streaming XL.streamDeckProfile");
+        {
+            let mut zip = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            let root = format!("{profile_uuid}.sdProfile");
+            zip.start_file(format!("{root}/manifest.json"), options).unwrap();
+            zip.write_all(root_manifest.as_bytes()).unwrap();
+            zip.start_file(format!("{root}/Profiles/{page_id}/manifest.json"), options)
+                .unwrap();
+            zip.write_all(page_manifest.as_bytes()).unwrap();
+            zip.start_file(format!("{root}/Profiles/{page_id}/icon.png"), options)
+                .unwrap();
+            zip.write_all(b"\x89PNG\r\n\x1a\nicon").unwrap();
+            zip.finish().unwrap();
+        }
+
+        let imported = import_sd_profile(&archive_path).unwrap();
+        assert_eq!(imported.name, "Streaming XL");
+        assert_eq!(imported.device_kind, DeckDeviceKind::ElgatoXl);
+        assert_eq!(imported.pages.len(), 1);
+        let page = &imported.pages[0];
+        assert_eq!(page.keys.len(), 2);
+
+        let k0 = page.keys.get(&0).unwrap();
+        assert_eq!(k0.visual.label, "Mute Macro");
+        assert_eq!(
+            k0.action,
+            DeckAction::SendHotkey {
+                chord: "Ctrl+Shift+M".into()
+            }
+        );
+        let icon = k0.visual.icon_path.as_ref().unwrap();
+        assert!(icon.is_file(), "extracted icon should be persisted: {icon:?}");
+        assert!(icon.starts_with(icon_cache_root().join(imported.id.to_string())));
+
+        let k8 = page.keys.get(&8).unwrap();
+        assert_eq!(k8.visual.label, "Game Mute");
+        assert!(matches!(
+            &k8.action,
+            DeckAction::PluginAction { uuid, .. } if uuid == "com.elgato.wavelink.mute"
+        ));
+
+        // Archive variant with manifest.json directly at the ZIP root.
+        let root_archive_path = dir.join("root-manifest.zip");
+        {
+            let mut zip = ZipWriter::new(fs::File::create(&root_archive_path).unwrap());
+            zip.start_file("manifest.json", options).unwrap();
+            zip.write_all(root_manifest.as_bytes()).unwrap();
+            zip.start_file(format!("Profiles/{page_id}/manifest.json"), options)
+                .unwrap();
+            zip.write_all(page_manifest.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let root_imported = import_sd_profile(&root_archive_path).unwrap();
+        assert_eq!(root_imported.name, "Streaming XL");
+        assert_eq!(root_imported.device_kind, DeckDeviceKind::ElgatoXl);
+        assert_eq!(root_imported.pages[0].keys.len(), 2);
+
+        // Round-trip export -> import through a `.streamDeckProfile` archive.
+        let exported_path = dir.join("roundtrip.streamDeckProfile");
+        let exported = export_sd_profile(&imported, &exported_path).unwrap();
+        assert_eq!(exported, exported_path);
+        assert!(exported.is_file());
+        {
+            let mut names_archive = ZipArchive::new(fs::File::open(&exported).unwrap()).unwrap();
+            let names: Vec<String> = (0..names_archive.len())
+                .map(|i| names_archive.by_index(i).unwrap().name().to_string())
+                .collect();
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name == "Streaming XL.sdProfile/manifest.json"),
+                "unexpected archive entries: {names:?}"
+            );
+        }
+
+        let reimported = import_sd_profile(&exported).unwrap();
+        assert_eq!(reimported.name, "Streaming XL");
+        assert_eq!(reimported.device_kind, DeckDeviceKind::ElgatoXl);
+        assert_eq!(reimported.pages.len(), 1);
+        assert_eq!(reimported.pages[0].keys.len(), 2);
+        assert_eq!(reimported.pages[0].keys[&0].action, k0.action);
+        assert_eq!(reimported.pages[0].keys[&8].action, k8.action);
+
+        let _ = fs::remove_dir_all(icon_cache_root().join(imported.id.to_string()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_manifest_path_traversal_in_images_and_page_ids() {
+        use std::io::Write;
+
+        let dir =
+            std::env::temp_dir().join(format!("deckpad-elgato-traversal-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let profile_uuid = "33333333-3333-3333-3333-333333333333";
+        let page_id = "11111111-1111-1111-1111-111111111111";
+        let outside_name = format!("deckpad-elgato-outside-{}.png", Uuid::new_v4());
+        let outside_file = std::env::temp_dir().join(&outside_name);
+        fs::write(&outside_file, b"\x89PNG\r\n\x1a\nescape").unwrap();
+
+        let root_manifest = r#"{
+            "Device": { "Model": "20GAT9901", "UUID": "XL-1" },
+            "Name": "Traversal",
+            "Pages": {
+                "Current": "11111111-1111-1111-1111-111111111111",
+                "Pages": ["11111111-1111-1111-1111-111111111111", "../evil"]
+            },
+            "Version": "2.0"
+        }"#;
+        // `../../../../` from `<root>/Profiles/<page>/` resolves to the system temp directory.
+        let escaped_image = format!("../../../../{outside_name}");
+        let page_manifest = format!(
+            r#"{{
+                "Controllers": [{{
+                    "Type": "Keypad",
+                    "Actions": {{
+                        "0,0": {{
+                            "UUID": "com.elgato.streamdeck.system.hotkey",
+                            "Name": "Hotkey",
+                            "Settings": {{ "chord": "Ctrl+A" }},
+                            "States": [{{ "Title": "Literal Traversal", "Image": "../../../../../outside.png" }}]
+                        }},
+                        "1,0": {{
+                            "UUID": "com.elgato.streamdeck.system.hotkey",
+                            "Name": "Hotkey",
+                            "Settings": {{ "chord": "Ctrl+B" }},
+                            "States": [{{ "Title": "Existing Outside", "Image": "{escaped_image}" }}]
+                        }}
+                    }}
+                }}]
+            }}"#
+        );
+        let evil_page_manifest = r#"{
+            "Controllers": [{
+                "Type": "Keypad",
+                "Actions": {
+                    "2,0": {
+                        "UUID": "com.elgato.streamdeck.system.hotkey",
+                        "Name": "Hotkey",
+                        "Settings": { "chord": "Ctrl+C" },
+                        "States": [{ "Title": "Escaped Page" }]
+                    }
+                }
+            }]
+        }"#;
+        let options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let archive_path = dir.join("traversal.streamDeckProfile");
+        {
+            let mut zip = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            let root = format!("{profile_uuid}.sdProfile");
+            zip.start_file(format!("{root}/manifest.json"), options).unwrap();
+            zip.write_all(root_manifest.as_bytes()).unwrap();
+            zip.start_file(format!("{root}/Profiles/{page_id}/manifest.json"), options)
+                .unwrap();
+            zip.write_all(page_manifest.as_bytes()).unwrap();
+            zip.start_file(format!("{root}/evil/manifest.json"), options)
+                .unwrap();
+            zip.write_all(evil_page_manifest.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let imported = import_sd_profile(&archive_path).unwrap();
+
+        // The `../evil` page ID is rejected; only the normal page is imported.
+        assert_eq!(imported.pages.len(), 1);
+        let page = &imported.pages[0];
+        assert_eq!(page.keys.len(), 2);
+        for key_index in [0, 1] {
+            let key = page.keys.get(&key_index).unwrap();
+            assert!(
+                key.visual.icon_path.is_none(),
+                "traversal image path must be rejected: {:?}",
+                key.visual.icon_path
+            );
+        }
+        // Nothing is copied to the shared icon cache outside this profile's cache root.
+        assert!(
+            !icon_cache_root().join(&outside_name).exists(),
+            "traversal target must not be copied outside the profile icon cache"
+        );
+        assert!(
+            !icon_cache_root().join(imported.id.to_string()).exists(),
+            "rejected icons must not be cached"
+        );
+
+        let _ = fs::remove_file(&outside_file);
         let _ = fs::remove_dir_all(&dir);
     }
 }

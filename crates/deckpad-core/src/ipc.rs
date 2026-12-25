@@ -2,6 +2,7 @@
 
 use crate::config::AppConfig;
 use crate::deck::DeckDeviceKind;
+use crate::library::SoundLibrary;
 use crate::sound::{RoutingTarget, SoundId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,10 @@ pub enum DaemonCommand {
     },
     GetConfig,
     UpdateConfig(AppConfig),
+    /// Replace the daemon's sound library (and persist `library.json`).
+    SyncLibrary {
+        library: SoundLibrary,
+    },
     ListPhysicalDecks,
     RefreshPhysicalDecks,
     SetDeckBrightness {
@@ -203,6 +208,12 @@ pub struct DaemonStatus {
     pub mic_muted: bool,
     pub master_volume_db: f32,
     pub connected_decks: Vec<String>,
+    /// Whether a live speaker output stream is currently running.
+    #[serde(default)]
+    pub audio_stream_active: bool,
+    /// Last error opening or switching the speaker output stream, if any.
+    #[serde(default)]
+    pub audio_error: Option<String>,
 }
 
 /// Live events pushed from `deckpad-daemon` to subscribed clients (GUI meters, progress, deck updates).
@@ -266,6 +277,8 @@ mod tests {
             mic_muted: true,
             master_volume_db: -6.0,
             connected_decks: vec!["deck-1".to_string()],
+            audio_stream_active: false,
+            audio_error: None,
         });
         let mut stream = Vec::new();
         write_frame(&mut stream, &first).expect("write first frame");
@@ -367,6 +380,9 @@ mod tests {
             },
             DaemonCommand::GetConfig,
             DaemonCommand::UpdateConfig(config),
+            DaemonCommand::SyncLibrary {
+                library: SoundLibrary::default(),
+            },
             DaemonCommand::ListPhysicalDecks,
             DaemonCommand::RefreshPhysicalDecks,
             DaemonCommand::SetDeckBrightness {
@@ -397,6 +413,21 @@ mod tests {
             let from_frame: DaemonCommand = decode_frame(&frame).expect("decode command frame");
             assert_eq!(from_frame, cmd);
         }
+    }
+
+    #[test]
+    fn daemon_status_deserializes_without_audio_health_fields() {
+        let json = r#"{
+            "backend_name": "cpal-wasapi",
+            "active_sounds": 0,
+            "is_paused": false,
+            "mic_muted": false,
+            "master_volume_db": 0.0,
+            "connected_decks": []
+        }"#;
+        let status: DaemonStatus = serde_json::from_str(json).expect("parse legacy status json");
+        assert!(!status.audio_stream_active);
+        assert_eq!(status.audio_error, None);
     }
 
     #[test]

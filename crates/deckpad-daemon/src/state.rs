@@ -10,7 +10,7 @@ use deckpad_audio::{
 use deckpad_core::config::AppConfig;
 use deckpad_core::deck::{DeckAction, DeckKey, KeyVisual};
 use deckpad_core::ipc::{DaemonStatus, PhysicalDeckInfo};
-use deckpad_core::library::DeckStore;
+use deckpad_core::library::{DeckStore, SoundLibrary};
 use deckpad_core::sound::{Category, CategoryId, RoutingTarget, SoundEdit, SoundEntry, SoundId};
 use deckpad_streamdeck::{
     ActionExecutor, DeckEvent, DeckInput, DeckManager, DeviceDescriptor,
@@ -144,6 +144,13 @@ pub struct DaemonState {
     pub hotkeys: HotkeyDispatcher,
     /// Where `config` is persisted; `None` keeps config in memory only (tests).
     pub config_path: Option<PathBuf>,
+    /// Where `library.json` is persisted on library sync; `None` keeps libraries in
+    /// memory only (tests).
+    pub library_path: Option<PathBuf>,
+    /// Whether a live speaker output stream is currently running.
+    pub audio_stream_active: bool,
+    /// Last error opening or switching the speaker output stream, if any.
+    pub audio_error: Option<String>,
     /// Live speaker output backend, attached by the daemon process for hot-switching.
     pub cpal_backend: Option<Arc<Mutex<CpalBackend>>>,
     /// Last brightness percent set per deck.
@@ -201,6 +208,9 @@ impl DaemonState {
             ptt,
             hotkeys: HotkeyDispatcher::new(),
             config_path: None,
+            library_path: None,
+            audio_stream_active: false,
+            audio_error: None,
             cpal_backend: None,
             deck_brightness: HashMap::new(),
             previously_played: None,
@@ -255,6 +265,67 @@ impl DaemonState {
         }
     }
 
+    /// Replace the in-memory sound library and persist `library.json` when configured.
+    pub fn sync_library(&mut self, mut library: SoundLibrary) {
+        library.sounds.sort_by_key(|sound| sound.index);
+        if self.sounds == library.sounds && self.categories == library.categories {
+            return;
+        }
+        self.sounds = library.sounds;
+        self.categories = library.categories;
+        self.decoded_clips.clear();
+        self.rebuild_hotkey_bindings();
+        if let Some(active_id) = self.playback.active_sound_id {
+            if let Some(position) = self.sounds.iter().position(|sound| sound.id == active_id) {
+                self.playback.active_sound_index = Some(self.sounds[position].index);
+            } else {
+                self.stop_playback();
+            }
+        }
+        if self
+            .selected_sound_index
+            .is_some_and(|position| position >= self.sounds.len())
+        {
+            self.selected_sound_index = None;
+        }
+        if self.resolve_category(self.selected_category).is_none() {
+            self.selected_category = ALL_SOUNDS_CATEGORY_INDEX;
+        }
+        if let Some(path) = self.library_path.clone() {
+            let library = SoundLibrary {
+                sounds: self.sounds.clone(),
+                categories: self.categories.clone(),
+            };
+            if let Err(err) = library.save_json(&path) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to save sound library"
+                );
+            }
+        }
+    }
+
+    /// Record the outcome of starting or switching the speaker output stream.
+    pub fn record_audio_stream_result(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.audio_stream_active = true;
+                self.audio_error = None;
+            }
+            Err(err) => {
+                self.audio_stream_active = false;
+                self.audio_error = Some(err);
+            }
+        }
+    }
+
+    /// Record a failed speaker stream operation while preserving the backend's actual stream state.
+    pub fn record_audio_stream_failure(&mut self, err: String, stream_active: bool) {
+        self.audio_stream_active = stream_active;
+        self.audio_error = Some(err);
+    }
+
     /// Rebuild hotkey bindings from each sound's `hotkey` string.
     pub fn rebuild_hotkey_bindings(&mut self) {
         self.hotkeys.clear();
@@ -278,6 +349,8 @@ impl DaemonState {
                 .into_iter()
                 .map(|deck| deck.id.clone())
                 .collect(),
+            audio_stream_active: self.audio_stream_active,
+            audio_error: self.audio_error.clone(),
         }
     }
 
@@ -868,9 +941,87 @@ impl DaemonState {
 
     /// Rediscover physical Stream Decks and return newly attached deck IDs.
     pub fn refresh_physical_decks(&mut self) -> Result<Vec<String>, String> {
-        self.decks
+        let connected = self
+            .decks
             .connect_discovered_devices()
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        for deck_id in &connected {
+            self.apply_stored_profile_for_deck(deck_id);
+            self.upload_configured_keys_if_present(deck_id);
+        }
+        Ok(connected)
+    }
+
+    fn upload_configured_keys_if_present(&mut self, deck_id: &str) {
+        let active_page = self.decks.active_page(deck_id).unwrap_or(0);
+        let has_configured_keys = self
+            .decks
+            .profile(deck_id)
+            .and_then(|profile| profile.pages.get(active_page))
+            .is_some_and(|page| !page.keys.is_empty());
+        if has_configured_keys && let Err(err) = self.push_deck_to_hardware(deck_id) {
+            tracing::warn!(
+                deck_id = %deck_id,
+                error = %err,
+                "failed to upload configured Stream Deck keys on attach"
+            );
+        }
+    }
+
+    fn apply_stored_profile_for_deck(&mut self, deck_id: &str) {
+        let Some(kind) = self.decks.deck(deck_id).map(|deck| deck.kind) else {
+            return;
+        };
+        let Some(profile) = self
+            .deck_store
+            .profiles
+            .iter()
+            .find(|profile| profile.device_kind == kind)
+            .cloned()
+        else {
+            return;
+        };
+        if let Err(err) = self.decks.assign_profile(deck_id, profile) {
+            tracing::warn!(
+                deck_id = %deck_id,
+                error = %err,
+                "failed to assign stored Stream Deck profile"
+            );
+        }
+    }
+
+    /// Playback state in the shape consumed by Stream Deck key rendering for one key.
+    /// Only a key bound to the currently playing sound reports active playback and progress.
+    fn deck_playback_state_for_key(
+        &self,
+        key: Option<&DeckKey>,
+    ) -> deckpad_streamdeck::PlaybackState {
+        let active = self.playback.status != PlayStatus::Stopped
+            && matches!(
+                key.map(|key| &key.action),
+                Some(DeckAction::PlaySound { sound_id, .. })
+                    if Some(*sound_id) == self.playback.active_sound_id
+            );
+        let progress = if active {
+            let (engine_position, engine_duration) = {
+                let engine = self.engine();
+                (engine.position_ms(), engine.duration_ms())
+            };
+            let position_ms = engine_position.max(self.playback.position_ms);
+            let duration_ms = self.playback.duration_ms.max(engine_duration);
+            if duration_ms > 0 {
+                (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        deckpad_streamdeck::PlaybackState {
+            active,
+            muted: self.mic_muted,
+            progress,
+        }
     }
 
     /// Dispatch a key press on a deck (or virtual grid) through the action executor.
@@ -931,12 +1082,10 @@ impl DaemonState {
         self.decks
             .set_key_binding(deck_id, page, usize::from(key_index), key)
             .map_err(|err| err.to_string())?;
+        let playback = self
+            .deck_playback_state_for_key(self.decks.resolve_key(deck_id, usize::from(key_index)));
         self.decks
-            .render_and_upload_key(
-                deck_id,
-                key_index,
-                &deckpad_streamdeck::PlaybackState::default(),
-            )
+            .render_and_upload_key(deck_id, key_index, &playback)
             .map_err(|err| err.to_string())
     }
 
@@ -947,10 +1096,11 @@ impl DaemonState {
             .deck(deck_id)
             .map(|deck| deck.kind.key_count())
             .ok_or_else(|| format!("deck not found: {deck_id}"))?;
-        let state = deckpad_streamdeck::PlaybackState::default();
         for key_index in 0..key_count {
+            let playback =
+                self.deck_playback_state_for_key(self.decks.resolve_key(deck_id, key_index));
             self.decks
-                .render_and_upload_key(deck_id, key_index as u8, &state)
+                .render_and_upload_key(deck_id, key_index as u8, &playback)
                 .map_err(|err| err.to_string())?;
         }
         Ok(())
@@ -1354,6 +1504,128 @@ mod tests {
         drop(state);
         let events = log.events();
         assert_eq!(events.last(), Some(&PttEvent::KeyUp(0x76)));
+    }
+
+    #[test]
+    fn stored_profile_keys_are_uploaded_when_deck_attaches() {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage, DeckProfile};
+        use deckpad_streamdeck::MemoryTransport;
+        use deckpad_streamdeck::manager::ConnectedDeck;
+
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "One", None)],
+            Vec::new(),
+        );
+        let sound_id = state.sounds[0].id;
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            0,
+            DeckKey {
+                visual: KeyVisual {
+                    label: "One".into(),
+                    ..KeyVisual::default()
+                },
+                action: DeckAction::PlaySound {
+                    sound_id,
+                    routing: None,
+                },
+            },
+        );
+        state.deck_store.profiles.push(DeckProfile {
+            id: uuid::Uuid::new_v4(),
+            name: "Stored".into(),
+            device_kind: DeckDeviceKind::ElgatoMk2,
+            pages: vec![DeckPage {
+                id: uuid::Uuid::new_v4(),
+                name: "Main".into(),
+                keys,
+            }],
+        });
+        let transport = MemoryTransport::new();
+        let probe = transport.clone();
+        state
+            .decks
+            .connect_deck(
+                ConnectedDeck {
+                    id: "mk2-1".into(),
+                    serial: None,
+                    kind: DeckDeviceKind::ElgatoMk2,
+                    active_page: 0,
+                },
+                Box::new(transport),
+                DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Empty".into(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: vec![DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".into(),
+                        keys: Default::default(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        state.apply_stored_profile_for_deck("mk2-1");
+        state.upload_configured_keys_if_present("mk2-1");
+        let reports = probe.take_written_reports();
+        assert!(!reports.is_empty());
+        assert!(
+            reports
+                .iter()
+                .any(|report| report.len() == 1024 && report[2] == 0),
+            "expected key 0 image reports, got {} reports",
+            reports.len()
+        );
+    }
+
+    #[test]
+    fn deck_playback_state_only_marks_key_bound_to_active_sound() {
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "One", None), sound(2, "Two", None)],
+            Vec::new(),
+        );
+        let first_id = state.sounds[0].id;
+        let second_id = state.sounds[1].id;
+        let key_for = |sound_id| DeckKey {
+            visual: KeyVisual::default(),
+            action: DeckAction::PlaySound {
+                sound_id,
+                routing: None,
+            },
+        };
+        let first_key = key_for(first_id);
+        let second_key = key_for(second_id);
+
+        let idle = state.deck_playback_state_for_key(Some(&first_key));
+        assert!(!idle.active);
+        assert!(!idle.muted);
+        assert_eq!(idle.progress, 0.0);
+
+        assert!(state.play_sound_index(1, Some(RoutingTarget::SpeakersOnly)));
+        state.playback.position_ms = 250;
+        state.playback.duration_ms = 1_000;
+        state.mic_muted = true;
+
+        let active = state.deck_playback_state_for_key(Some(&first_key));
+        assert!(active.active);
+        assert!(active.muted);
+        assert!((active.progress - 0.25).abs() < 1e-6);
+
+        for inactive in [
+            state.deck_playback_state_for_key(Some(&second_key)),
+            state.deck_playback_state_for_key(None),
+            state.deck_playback_state_for_key(Some(&DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::StopAll,
+            })),
+        ] {
+            assert!(!inactive.active);
+            assert!(inactive.muted);
+            assert_eq!(inactive.progress, 0.0);
+        }
     }
 
     #[test]

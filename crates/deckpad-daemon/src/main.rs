@@ -114,6 +114,7 @@ fn main() -> Result<()> {
     state.deck_store = deck_store;
     state.backend_name = audio.name().to_string();
     state.config_path = config_path;
+    state.library_path = SoundLibrary::default_library_path();
 
     // PTT injection is opt-in: only install the OS driver when a PTT key is configured.
     #[cfg(windows)]
@@ -188,11 +189,18 @@ fn main() -> Result<()> {
         .unwrap_or_else(|poison| poison.into_inner())
         .start_playback_stream(Arc::clone(&state.playback_engine));
     match stream_result {
-        Ok(()) => info!("live speaker playback stream started"),
-        Err(err) => tracing::warn!(
-            error = %err,
-            "speaker output unavailable; continuing without live playback"
-        ),
+        Ok(()) => {
+            state.record_audio_stream_result(Ok(()));
+            info!("live speaker playback stream started");
+        }
+        Err(err) => {
+            let message = err.to_string();
+            state.record_audio_stream_result(Err(message.clone()));
+            tracing::warn!(
+                error = %message,
+                "speaker output unavailable; continuing without live playback"
+            );
+        }
     }
     state.cpal_backend = Some(Arc::clone(&output_backend));
 

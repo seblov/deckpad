@@ -35,6 +35,8 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 WizardStyle=modern
 CloseApplications=yes
+SetupIconFile=..\assets\deckpad.ico
+UninstallDisplayIcon={app}\deckpad-gui.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -48,12 +50,13 @@ Source: "{#BinDir}\deckpad-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\deckpad-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\deckpad-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\deckpad_win_apo.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\assets\deckpad.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\DeckPad"; Filename: "{app}\deckpad-gui.exe"
-Name: "{autodesktop}\DeckPad"; Filename: "{app}\deckpad-gui.exe"; Tasks: desktopicon
+Name: "{autoprograms}\DeckPad"; Filename: "{app}\deckpad-gui.exe"; IconFilename: "{app}\deckpad.ico"
+Name: "{autodesktop}\DeckPad"; Filename: "{app}\deckpad-gui.exe"; IconFilename: "{app}\deckpad.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DeckPadDaemon"; ValueData: """{app}\deckpad-daemon.exe"""; Flags: uninsdeletevalue; Tasks: autostartdaemon

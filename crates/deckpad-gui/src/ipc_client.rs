@@ -391,6 +391,8 @@ mod tests {
                         mic_muted: true,
                         master_volume_db: -6.0,
                         connected_decks: vec![],
+                        audio_stream_active: true,
+                        audio_error: None,
                     }),
                     DaemonCommand::PlayIndex { index: 9, .. } => {
                         DaemonResponse::Error("no such sound".into())

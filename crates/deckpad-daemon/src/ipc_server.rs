@@ -61,14 +61,18 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
         DaemonCommand::SetAudioDevices {
             input_device,
             output_device,
-        } => {
-            set_audio_devices(state, input_device, output_device);
-            DaemonResponse::Ok
-        }
+        } => match set_audio_devices(state, input_device, output_device) {
+            Ok(()) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error(err),
+        },
         DaemonCommand::GetConfig => DaemonResponse::Config(state.config.clone()),
         DaemonCommand::UpdateConfig(config) => {
             state.apply_config(config);
             state.save_config();
+            DaemonResponse::Ok
+        }
+        DaemonCommand::SyncLibrary { library } => {
+            state.sync_library(library);
             DaemonResponse::Ok
         }
         DaemonCommand::ListPhysicalDecks => {
@@ -171,26 +175,39 @@ fn set_audio_devices(
     state: &mut DaemonState,
     input_device: Option<String>,
     output_device: Option<String>,
-) {
-    state.config.audio.input_device = input_device;
-    let stream_device = output_device.clone();
-    state.config.audio.output_device = output_device;
-    state.save_config();
+) -> Result<(), String> {
     let Some(backend) = state.cpal_backend.clone() else {
-        return;
+        state.config.audio.input_device = input_device;
+        state.config.audio.output_device = output_device;
+        state.save_config();
+        return Ok(());
     };
     let engine = Arc::clone(&state.playback_engine);
-    let result = {
+    let stream_device = output_device.clone();
+    let (result, stream_active) = {
         let mut backend = backend.lock().unwrap_or_else(|poison| poison.into_inner());
-        backend.start_playback_stream_for_device(engine, stream_device.as_deref())
+        let result = backend.start_playback_stream_for_device(engine, stream_device.as_deref());
+        (result, backend.is_playback_stream_active())
     };
     match result {
-        Ok(()) => info!(output_device = ?stream_device, "switched speaker playback stream"),
-        Err(err) => warn!(
-            output_device = ?stream_device,
-            error = %err,
-            "failed to switch speaker playback stream"
-        ),
+        Ok(()) => {
+            state.config.audio.input_device = input_device;
+            state.config.audio.output_device = output_device;
+            state.save_config();
+            state.record_audio_stream_result(Ok(()));
+            info!(output_device = ?stream_device, "switched speaker playback stream");
+            Ok(())
+        }
+        Err(err) => {
+            let message = err.to_string();
+            state.record_audio_stream_failure(message.clone(), stream_active);
+            warn!(
+                output_device = ?stream_device,
+                error = %message,
+                "failed to switch speaker playback stream"
+            );
+            Err(message)
+        }
     }
 }
 
@@ -470,12 +487,13 @@ mod tests {
     use deckpad_core::config::AppConfig;
     use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
     use deckpad_core::ipc::{DaemonStatus, decode_frame, encode_frame};
+    use deckpad_core::library::SoundLibrary;
     use deckpad_core::sound::{RoutingTarget, SoundEdit, SoundEntry, SoundId};
     use deckpad_streamdeck::MemoryTransport;
     use deckpad_streamdeck::manager::ConnectedDeck;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use uuid::Uuid;
 
     struct MemoryStream {
@@ -534,6 +552,288 @@ mod tests {
             responses.push(read_frame(&mut cursor).expect("decode response frame"));
         }
         responses
+    }
+
+    fn write_pcm16_wav(path: &Path, sample_rate: u32, channels: u16, frames: usize) {
+        let data_len = (frames * usize::from(channels) * 2) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for frame in 0..frames {
+            let phase = frame as f32 / sample_rate as f32 * 440.0 * std::f32::consts::TAU;
+            let sample = (phase.sin() * 0.5 * f32::from(i16::MAX)) as i16;
+            for _ in 0..channels {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn key_jpeg(reports: &[Vec<u8>], key_index: u8) -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        for report in reports.iter().filter(|report| report[2] == key_index) {
+            let len = u16::from_le_bytes(report[4..6].try_into().unwrap()) as usize;
+            jpeg.extend_from_slice(&report[8..8 + len]);
+        }
+        jpeg
+    }
+
+    #[test]
+    fn sync_library_play_sound_decodes_and_renders_every_routing_mode() {
+        let dir = std::env::temp_dir().join(format!("deckpad-daemon-sync-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("synced.wav");
+        write_pcm16_wav(&wav_path, 48_000, 2, 4_800);
+        let library_path = dir.join("library.json");
+        let sound_id = SoundId::new();
+        let library = SoundLibrary {
+            sounds: vec![SoundEntry {
+                id: sound_id,
+                index: 1,
+                title: "Synced".into(),
+                path: wav_path,
+                duration_ms: Some(100),
+                hotkey: None,
+                category_id: None,
+                edit: SoundEdit::default(),
+            }],
+            categories: Vec::new(),
+        };
+        let mut state = DaemonState::default();
+        state.library_path = Some(library_path.clone());
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::SyncLibrary {
+                    library: library.clone(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        assert_eq!(SoundLibrary::load_json(&library_path).unwrap(), library);
+        assert_eq!(state.sounds[0].id, sound_id);
+
+        for (routing, expect_mic, expect_speakers) in [
+            (RoutingTarget::SpeakersOnly, false, true),
+            (RoutingTarget::MicAndSpeakers, true, true),
+            (RoutingTarget::MicOnly, true, false),
+        ] {
+            assert_eq!(
+                dispatch_ipc(
+                    &mut state,
+                    DaemonCommand::PlaySound {
+                        sound_id,
+                        routing: Some(routing),
+                    },
+                ),
+                DaemonResponse::Ok
+            );
+            let mut engine = state.playback_engine.lock().unwrap();
+            let mic_in = vec![0.0f32; 512 * 2];
+            let mut mic_out = vec![0.0f32; 512 * 2];
+            let mut speaker_out = vec![0.0f32; 512 * 2];
+            assert_eq!(
+                engine.render_block(&mic_in, &mut mic_out, &mut speaker_out),
+                512
+            );
+            assert_eq!(
+                mic_out.iter().any(|&sample| sample != 0.0),
+                expect_mic,
+                "unexpected mic output for {routing:?}"
+            );
+            assert_eq!(
+                speaker_out.iter().any(|&sample| sample != 0.0),
+                expect_speakers,
+                "unexpected speaker output for {routing:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_stream_failure_is_reported_in_status_and_ipc_error() {
+        let mut state = state_with_sounds();
+        state.cpal_backend = Some(std::sync::Arc::new(Mutex::new(CpalBackend::new())));
+        let missing = "DeckPad Missing Output Device (test)";
+        let response = dispatch_ipc(
+            &mut state,
+            DaemonCommand::SetAudioDevices {
+                input_device: None,
+                output_device: Some(missing.into()),
+            },
+        );
+        let DaemonResponse::Error(message) = response else {
+            panic!("expected audio device error, got {response:?}");
+        };
+        assert!(message.contains(missing), "unexpected error: {message}");
+
+        let status = state.status();
+        assert!(!status.audio_stream_active);
+        assert!(
+            status
+                .audio_error
+                .as_deref()
+                .is_some_and(|error| error.contains(missing)),
+            "unexpected audio_error: {:?}",
+            status.audio_error
+        );
+
+        let DaemonResponse::Status(status) = dispatch_ipc(&mut state, DaemonCommand::GetStatus)
+        else {
+            panic!("expected status response");
+        };
+        assert!(!status.audio_stream_active);
+        assert!(status.audio_error.is_some());
+    }
+
+    #[test]
+    fn failed_audio_device_switch_keeps_prior_config_and_reports_active_stream() {
+        let mut state = state_with_sounds();
+        state.config.audio.input_device = Some("Previous Mic".into());
+        state.config.audio.output_device = Some("Previous Speakers".into());
+        let dir = std::env::temp_dir().join(format!("deckpad-daemon-audio-{}", Uuid::new_v4()));
+        let path = dir.join("config.toml");
+        state.config_path = Some(path.clone());
+        state.save_config();
+
+        let backend = std::sync::Arc::new(Mutex::new(CpalBackend::new()));
+        let started = backend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .start_playback_stream(Arc::clone(&state.playback_engine));
+        if started.is_err() {
+            // No usable output device in this environment to keep an active prior stream.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        state.cpal_backend = Some(std::sync::Arc::clone(&backend));
+
+        let missing = "DeckPad Missing Output Device (test)";
+        let response = dispatch_ipc(
+            &mut state,
+            DaemonCommand::SetAudioDevices {
+                input_device: Some("New Mic".into()),
+                output_device: Some(missing.into()),
+            },
+        );
+        let DaemonResponse::Error(message) = response else {
+            panic!("expected audio device error, got {response:?}");
+        };
+        assert!(message.contains(missing), "unexpected error: {message}");
+
+        assert_eq!(
+            state.config.audio.input_device.as_deref(),
+            Some("Previous Mic")
+        );
+        assert_eq!(
+            state.config.audio.output_device.as_deref(),
+            Some("Previous Speakers")
+        );
+        assert_eq!(AppConfig::load_from_file(&path).unwrap(), state.config);
+
+        let stream_active = backend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_playback_stream_active();
+        let status = state.status();
+        assert!(stream_active, "prior stream should still be running");
+        assert_eq!(status.audio_stream_active, stream_active);
+        assert!(
+            status
+                .audio_error
+                .as_deref()
+                .is_some_and(|error| error.contains(missing)),
+            "unexpected audio_error: {:?}",
+            status.audio_error
+        );
+
+        backend
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .stop_playback_stream();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deck_uploads_render_current_playback_state() {
+        let mut state = state_with_sounds();
+        let probe = connect_mock_mk2(&mut state, "mk2-1");
+        state.playback.status = PlayStatus::Playing;
+        state.playback.active_sound_id = Some(state.sounds[0].id);
+        state.playback.duration_ms = 1_000;
+        state.playback.position_ms = 500;
+        state.mic_muted = true;
+
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::BindAndUploadDeckKey {
+                    deck_id: "mk2-1".into(),
+                    key_index: 0,
+                    label: "One".into(),
+                    color_hex: "#112233".into(),
+                    sound_index: Some(1),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let active_bind = key_jpeg(&probe.take_written_reports(), 0);
+        assert!(!active_bind.is_empty());
+
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::PushDeckToHardware {
+                    deck_id: "mk2-1".into(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let active_push = key_jpeg(&probe.take_written_reports(), 0);
+        assert_eq!(active_push, active_bind);
+
+        assert_eq!(
+            dispatch_ipc(&mut state, DaemonCommand::StopAll),
+            DaemonResponse::Ok
+        );
+        state.mic_muted = false;
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::PushDeckToHardware {
+                    deck_id: "mk2-1".into(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let idle_push = key_jpeg(&probe.take_written_reports(), 0);
+        assert_ne!(active_push, idle_push);
+
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::BindAndUploadDeckKey {
+                    deck_id: "mk2-1".into(),
+                    key_index: 0,
+                    label: "One".into(),
+                    color_hex: "#112233".into(),
+                    sound_index: Some(1),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let idle_bind = key_jpeg(&probe.take_written_reports(), 0);
+        assert_eq!(idle_bind, idle_push);
     }
 
     #[test]
@@ -739,6 +1039,8 @@ mod tests {
             mic_muted: false,
             master_volume_db: 0.0,
             connected_decks: Vec::new(),
+            audio_stream_active: false,
+            audio_error: None,
         };
         assert_eq!(status, expected);
     }

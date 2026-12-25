@@ -13,7 +13,8 @@ use deckpad_core::elgato_profile::{
 use deckpad_core::ipc::{
     DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, PhysicalDeckInfo,
 };
-use deckpad_core::sound::{PlaybackMode, RoutingTarget, SoundEdit, SoundId};
+use deckpad_core::library::SoundLibrary;
+use deckpad_core::sound::{CategoryId, PlaybackMode, RoutingTarget, SoundEdit, SoundId};
 use deckpad_core::spl::{Category as SplCategory, CategoryType, Hotkey, Sound, SoundList};
 use deckpad_core::updater::{
     ApplyOutcome, InstallKind, ReleaseInfo, UpdateCheckResult, check_for_updates,
@@ -262,6 +263,8 @@ enum UpdateTaskResult {
 pub struct DeckPadApp {
     pub list: SoundList,
     sound_ids: Vec<SoundId>,
+    /// Category IDs loaded from `library.json`, kept so snapshots don't regenerate them.
+    category_ids: Vec<CategoryId>,
     pub edits: Vec<SoundEdit>,
     pub ipc: IpcClient,
     selected_category: Option<usize>,
@@ -277,6 +280,11 @@ pub struct DeckPadApp {
     pub master_volume_db: f32,
     pub backend_name: String,
     pub daemon_active_sounds: usize,
+    pub audio_stream_active: bool,
+    pub audio_error: Option<String>,
+    library_dirty: bool,
+    /// Clip edits included in the last library confirmed by the daemon.
+    synced_edits: Vec<SoundEdit>,
     last_status_poll: Option<Instant>,
     clip_cache: RefCell<HashMap<PathBuf, Option<DecodedClip>>>,
     pub routing: RoutingTarget,
@@ -348,7 +356,14 @@ impl DeckPadApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
         let mut app = Self::new_headless();
-        let _ = app.load_demo_fixture();
+        let loaded_saved = SoundLibrary::default_library_path()
+            .filter(|path| path.is_file())
+            .is_some_and(|path| app.load_saved_library(&path));
+        if loaded_saved {
+            app.reset_deck_profile();
+        } else {
+            let _ = app.load_demo_fixture();
+        }
         app.load_local_config();
         if !app.reconnect_daemon() && app.config.runtime.mode == RuntimeMode::AppManaged {
             app.start_engine();
@@ -382,6 +397,7 @@ impl DeckPadApp {
         Self {
             list: SoundList::default(),
             sound_ids: Vec::new(),
+            category_ids: Vec::new(),
             edits: Vec::new(),
             ipc,
             selected_category: None,
@@ -397,6 +413,10 @@ impl DeckPadApp {
             master_volume_db: 0.0,
             backend_name: String::new(),
             daemon_active_sounds: 0,
+            audio_stream_active: false,
+            audio_error: None,
+            library_dirty: true,
+            synced_edits: Vec::new(),
             last_status_poll: None,
             clip_cache: RefCell::new(HashMap::new()),
             routing: RoutingTarget::MicAndSpeakers,
@@ -490,6 +510,8 @@ impl DeckPadApp {
         }
         self.backend_name.clear();
         self.daemon_active_sounds = 0;
+        self.audio_stream_active = false;
+        self.audio_error = None;
         self.last_status_poll = None;
         self.settings_loaded = false;
     }
@@ -1207,6 +1229,55 @@ impl DeckPadApp {
 
     // ---- Library / .spl import & export -------------------------------------------------
 
+    /// Snapshot of the GUI library in the daemon's [`SoundLibrary`] shape, keeping the
+    /// stable [`SoundId`]s bound to deck keys and the GUI's clip edits.
+    fn library_snapshot(&self) -> SoundLibrary {
+        let mut library = SoundLibrary::from_spl(&self.list, None);
+        for (index, category) in library.categories.iter_mut().enumerate() {
+            let Some(&id) = self.category_ids.get(index) else {
+                continue;
+            };
+            let generated = category.id;
+            category.id = id;
+            for entry in &mut library.sounds {
+                if entry.category_id == Some(generated) {
+                    entry.category_id = Some(id);
+                }
+            }
+        }
+        for (index, entry) in library.sounds.iter_mut().enumerate() {
+            if let Some(&id) = self.sound_ids.get(index) {
+                entry.id = id;
+            }
+            if let Some(edit) = self.edits.get(index) {
+                entry.edit = edit.clone();
+            }
+        }
+        library
+    }
+
+    fn library_needs_sync(&self) -> bool {
+        self.library_dirty || self.edits != self.synced_edits
+    }
+
+    /// Push the current library (sounds, categories, IDs, and clip edits) to the daemon.
+    pub fn sync_library(&mut self) -> bool {
+        self.library_dirty = true;
+        if !self.ipc.is_connected() {
+            return false;
+        }
+        let library = self.library_snapshot();
+        let ok = matches!(
+            self.send_ipc(DaemonCommand::SyncLibrary { library }),
+            Some(DaemonResponse::Ok)
+        );
+        if ok {
+            self.library_dirty = false;
+            self.synced_edits = self.edits.clone();
+        }
+        ok
+    }
+
     /// Parse `.spl` bytes and replace the current library. Leaves prior state untouched on error.
     pub fn import_spl_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
         let list = SoundList::parse_spl(bytes).map_err(|err| err.to_string())?;
@@ -1214,6 +1285,7 @@ impl DeckPadApp {
         self.sound_ids = (0..self.list.sounds.len())
             .map(|_| SoundId::new())
             .collect();
+        self.category_ids.clear();
         self.edits = vec![SoundEdit::default(); self.list.sounds.len()];
         self.selected_sound = None;
         self.selected_category = None;
@@ -1226,6 +1298,7 @@ impl DeckPadApp {
         self.meter_r = 0.0;
         self.clip_cache.borrow_mut().clear();
         self.notice = format!("Imported {} sounds", self.list.sounds.len());
+        self.sync_library();
         Ok(())
     }
 
@@ -1235,6 +1308,42 @@ impl DeckPadApp {
 
     pub fn export_spl_bytes(&self) -> Vec<u8> {
         self.list.write_spl()
+    }
+
+    /// Load a persisted `library.json`, preserving its sound IDs, categories, hotkeys and edits.
+    pub fn load_saved_library(&mut self, path: &Path) -> bool {
+        let library = match SoundLibrary::load_json(path) {
+            Ok(library) => library,
+            Err(err) => {
+                self.notice = format!("Failed to load saved library: {err}");
+                return false;
+            }
+        };
+        self.category_ids = library
+            .categories
+            .iter()
+            .map(|category| category.id)
+            .collect();
+        self.list = library.to_spl();
+        self.sound_ids = library.sounds.iter().map(|sound| sound.id).collect();
+        self.edits = library
+            .sounds
+            .iter()
+            .map(|sound| sound.edit.clone())
+            .collect();
+        self.selected_category = None;
+        self.search.clear();
+        self.selected_sound = self.filtered_sound_indices().first().copied();
+        self.active_sounds.clear();
+        self.queued.clear();
+        self.is_paused = false;
+        self.paused_at = None;
+        self.meter_l = 0.0;
+        self.meter_r = 0.0;
+        self.clip_cache.borrow_mut().clear();
+        self.library_dirty = true;
+        self.notice = format!("Loaded saved library ({} sounds)", self.list.sounds.len());
+        true
     }
 
     /// Load `tests/fixtures/full-featured.spl` if present on disk, else the built-in demo list.
@@ -1284,6 +1393,7 @@ impl DeckPadApp {
             ..Default::default()
         });
         self.notice = format!("Added category '{name}'");
+        self.sync_library();
         true
     }
 
@@ -1304,6 +1414,7 @@ impl DeckPadApp {
         self.edits.push(SoundEdit::default());
         self.selected_sound = Some(index);
         self.notice = format!("Added sound '{title}'");
+        self.sync_library();
         index
     }
 
@@ -1357,6 +1468,9 @@ impl DeckPadApp {
     pub fn play_sound(&mut self, index: usize) {
         if index >= self.list.sounds.len() {
             return;
+        }
+        if self.ipc.is_connected() && self.library_needs_sync() {
+            self.sync_library();
         }
         if let Some(&sound_id) = self.sound_ids.get(index) {
             let routing = self.routing;
@@ -1471,6 +1585,8 @@ impl DeckPadApp {
         if !self.ipc.reconnect() {
             self.backend_name.clear();
             self.daemon_active_sounds = 0;
+            self.audio_stream_active = false;
+            self.audio_error = None;
             self.last_status_poll = None;
             self.settings_loaded = false;
             self.notice =
@@ -1493,6 +1609,8 @@ impl DeckPadApp {
         } else {
             self.backend_name.clear();
             self.daemon_active_sounds = 0;
+            self.audio_stream_active = false;
+            self.audio_error = None;
             self.last_status_poll = None;
             self.settings_loaded = false;
             self.notice = "Engine disconnected.".into();
@@ -1505,6 +1623,8 @@ impl DeckPadApp {
         if self.load_config_from_daemon() {
             self.settings_loaded = true;
         }
+        // A new or restarted daemon starts without the GUI's sounds; always push them.
+        self.sync_library();
         self.refresh_audio_devices();
         if self.active_tab == ViewTab::StreamDeck {
             self.refresh_physical_decks();
@@ -1515,6 +1635,8 @@ impl DeckPadApp {
     pub fn apply_daemon_status(&mut self, status: &DaemonStatus) {
         self.backend_name = status.backend_name.clone();
         self.daemon_active_sounds = status.active_sounds;
+        self.audio_stream_active = status.audio_stream_active;
+        self.audio_error = status.audio_error.clone();
         if status.is_paused && !self.is_paused {
             self.is_paused = true;
             self.paused_at = Some(Instant::now());
@@ -1547,6 +1669,8 @@ impl DeckPadApp {
             if !self.ipc.is_connected() {
                 self.backend_name.clear();
                 self.daemon_active_sounds = 0;
+                self.audio_stream_active = false;
+                self.audio_error = None;
                 self.settings_loaded = false;
                 self.notice = "Engine connection lost — click Start Engine to reconnect.".into();
             }
@@ -1569,6 +1693,9 @@ impl DeckPadApp {
     /// Advance playback state and meter smoothing. Call once per frame with the current time.
     pub fn tick(&mut self, now: Instant) {
         self.poll_daemon_status(now);
+        if self.library_needs_sync() {
+            self.sync_library();
+        }
         self.advance_playback(now);
         let (left, right) = self.meter_levels(now);
         self.meter_l += (left - self.meter_l) * 0.4;
@@ -1832,37 +1959,69 @@ impl DeckPadApp {
         Ok(key_count)
     }
 
-    /// Open a folder picker to import an Elgato `.sdProfile` directory.
+    /// Open a file picker to import an Elgato `.streamDeckProfile` archive (or `.sdProfile`
+    /// manifest/directory) into DeckPad's deck grid.
     pub fn import_elgato_profile_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Select Elgato .sdProfile folder");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Import Elgato Stream Deck Profile")
+            .add_filter(
+                "Elgato Stream Deck Profile",
+                &["streamDeckProfile", "zip", "json"],
+            );
         if let Some(dir) = default_elgato_profiles_dir().filter(|p| p.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(path) = dialog.pick_folder() {
-            if let Err(err) = self.import_elgato_profile_from_path(&path) {
-                self.notice = format!("Elgato profile import failed: {err}");
-            }
+        if let Some(path) = dialog.pick_file()
+            && let Err(err) = self.import_elgato_profile_from_path(&path)
+        {
+            self.notice = format!("Elgato profile import failed: {err}");
         }
     }
 
-    /// Open a folder picker to export the current DeckPad profile as an Elgato `.sdProfile`.
+    /// Open a save dialog to export the current DeckPad profile as an Elgato `.streamDeckProfile`.
     pub fn export_elgato_profile_dialog(&mut self) {
         let Some(profile) = self.deck.profile(VIRTUAL_DECK_ID).cloned() else {
             self.notice = "No active deck profile to export.".into();
             return;
         };
-        let mut dialog = rfd::FileDialog::new().set_title("Choose destination folder for .sdProfile");
+        let stem: String = profile
+            .name
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let stem = if stem.is_empty() {
+            "deckpad-profile".to_string()
+        } else {
+            stem
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Elgato Stream Deck Profile")
+            .set_file_name(format!("{stem}.streamDeckProfile"))
+            .add_filter("Elgato Stream Deck Profile", &["streamDeckProfile"]);
         if let Some(dir) = default_elgato_profiles_dir().filter(|p| p.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
-        if let Some(dest) = dialog.pick_folder() {
-            match export_sd_profile(&profile, &dest) {
-                Ok(out) => {
-                    self.notice = format!("Exported Elgato profile to {}", out.display());
-                }
-                Err(err) => {
-                    self.notice = format!("Elgato profile export failed: {err}");
-                }
+        let Some(mut dest) = dialog.save_file() else {
+            return;
+        };
+        if dest.extension().is_none() {
+            dest.set_extension("streamDeckProfile");
+        }
+        match export_sd_profile(&profile, &dest) {
+            Ok(out) => {
+                self.notice = format!("Exported Elgato profile to {}", out.display());
+            }
+            Err(err) => {
+                self.notice = format!("Elgato profile export failed: {err}");
             }
         }
     }
@@ -2601,6 +2760,94 @@ mod tests {
     }
 
     #[test]
+    fn load_saved_library_preserves_ids_categories_hotkeys_and_edits() {
+        use deckpad_core::sound::{Category, CategoryId, SoundEntry};
+
+        let dir =
+            std::env::temp_dir().join(format!("deckpad-gui-saved-library-{}", Uuid::new_v4()));
+        let path = dir.join("library.json");
+        let intros_id = CategoryId::new();
+        let fx_id = CategoryId::new();
+        let first_id = SoundId::new();
+        let second_id = SoundId::new();
+        let edit = SoundEdit {
+            gain_db: -4.5,
+            normalize_target_db: Some(-14.0),
+            trim_start_ms: Some(120),
+            trim_end_ms: Some(900),
+            fade_in_ms: 25,
+            fade_out_ms: 40,
+        };
+        let saved = SoundLibrary {
+            categories: vec![
+                Category {
+                    id: intros_id,
+                    name: "Intros".into(),
+                    parent_id: None,
+                },
+                Category {
+                    id: fx_id,
+                    name: "FX".into(),
+                    parent_id: None,
+                },
+            ],
+            sounds: vec![
+                SoundEntry {
+                    id: first_id,
+                    index: 1,
+                    title: "Air Horn".into(),
+                    path: PathBuf::from(r"C:\clips\airhorn.wav"),
+                    duration_ms: Some(2_000),
+                    hotkey: Some("Ctrl+A".into()),
+                    category_id: Some(intros_id),
+                    edit: edit.clone(),
+                },
+                SoundEntry {
+                    id: second_id,
+                    index: 2,
+                    title: "Ding".into(),
+                    path: PathBuf::from(r"C:\clips\ding.wav"),
+                    duration_ms: Some(1_000),
+                    hotkey: Some("Num5".into()),
+                    category_id: Some(fx_id),
+                    edit: SoundEdit::default(),
+                },
+            ],
+        };
+        saved.save_json(&path).expect("save library json");
+
+        let mut app = DeckPadApp::new_headless();
+        assert!(app.load_saved_library(&path));
+
+        assert_eq!(app.sound_ids, vec![first_id, second_id]);
+        assert_eq!(app.edits, vec![edit, SoundEdit::default()]);
+        assert_eq!(app.selected_sound, Some(0));
+        assert_eq!(app.list.sounds.len(), 2);
+        assert_eq!(app.list.sounds[0].title, "Air Horn");
+        assert_eq!(app.list.sounds[1].title, "Ding");
+        let normal_categories: Vec<(&str, Vec<usize>)> = app
+            .list
+            .categories
+            .iter()
+            .filter(|category| category.kind == CategoryType::Normal)
+            .map(|category| (category.name.as_str(), category.sounds.clone()))
+            .collect();
+        assert_eq!(
+            normal_categories,
+            vec![("Intros", vec![0]), ("FX", vec![1])]
+        );
+        assert_eq!(
+            app.library_snapshot(),
+            saved,
+            "snapshot must keep saved IDs, categories, hotkeys and edits"
+        );
+        assert!(!app.load_saved_library(&dir.join("missing.json")));
+        assert_eq!(app.sound_ids, vec![first_id, second_id]);
+
+        std::fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
     fn search_and_category_filter_sounds() {
         let mut app = loaded_app();
         app.search = "beta".into();
@@ -2673,6 +2920,35 @@ mod tests {
                 .iter()
                 .any(|category| category.name == "Memes")
         );
+    }
+
+    #[test]
+    fn library_snapshot_keeps_gui_sound_ids_edits_and_categories() {
+        let mut app = loaded_app();
+        app.edits[1].gain_db = -6.0;
+        app.edits[1].trim_start_ms = Some(250);
+        let library = app.library_snapshot();
+        let ids: Vec<SoundId> = library.sounds.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, app.sound_ids);
+        assert_eq!(library.sounds[0].index, 1);
+        assert_eq!(library.sounds[0].duration_ms, Some(5_000));
+        assert_eq!(library.sounds[0].hotkey.as_deref(), Some("Ctrl+A"));
+        assert_eq!(library.sounds[1].hotkey.as_deref(), Some("Num12"));
+        assert_eq!(library.sounds[1].edit, app.edits[1]);
+        assert_eq!(library.categories.len(), 2);
+        let my_sounds = library
+            .categories
+            .iter()
+            .find(|category| category.name == "My Sounds")
+            .expect("My Sounds category");
+        let effects = library
+            .categories
+            .iter()
+            .find(|category| category.name == "Effects")
+            .expect("Effects category");
+        assert_eq!(library.sounds[0].category_id, Some(my_sounds.id));
+        assert_eq!(library.sounds[1].category_id, Some(effects.id));
+        assert_eq!(library.sounds[2].category_id, Some(my_sounds.id));
     }
 
     #[test]
@@ -2985,6 +3261,8 @@ mod tests {
             mic_muted: true,
             master_volume_db: -7.5,
             connected_decks: vec!["virtual-deck".into()],
+            audio_stream_active: true,
+            audio_error: None,
         };
         app.apply_daemon_status(&status);
         assert_eq!(app.backend_name, "cpal-wasapi");
@@ -2993,6 +3271,8 @@ mod tests {
         assert!(app.paused_at.is_some());
         assert!(app.mic_muted);
         assert!((app.master_volume_db + 7.5).abs() < f32::EPSILON);
+        assert!(app.audio_stream_active);
+        assert_eq!(app.audio_error, None);
 
         app.apply_daemon_status(&DaemonStatus {
             backend_name: "stub".into(),
@@ -3001,6 +3281,8 @@ mod tests {
             mic_muted: false,
             master_volume_db: 99.0,
             connected_decks: vec![],
+            audio_stream_active: false,
+            audio_error: Some("output device unavailable".into()),
         });
         assert_eq!(app.backend_name, "stub");
         assert_eq!(app.daemon_active_sounds, 0);
@@ -3008,6 +3290,11 @@ mod tests {
         assert!(app.paused_at.is_none());
         assert!(!app.mic_muted);
         assert_eq!(app.master_volume_db, MAX_MASTER_DB);
+        assert!(!app.audio_stream_active);
+        assert_eq!(
+            app.audio_error.as_deref(),
+            Some("output device unavailable")
+        );
     }
 
     #[test]

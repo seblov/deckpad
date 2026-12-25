@@ -6,11 +6,17 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     let _ = tracing_subscriber::fmt().try_init();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([980.0, 620.0])
+        .with_title(APP_TITLE);
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/assets/deckpad.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([980.0, 620.0])
-            .with_title(APP_TITLE),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

@@ -607,6 +607,8 @@ mod tests {
             mic_muted: true,
             master_volume_db: -6.0,
             connected_decks: vec!["deck-1".to_string()],
+            audio_stream_active: false,
+            audio_error: None,
         };
         let incoming = encode_frame(&DaemonResponse::Status(status.clone())).unwrap();
         let mut client = IpcClient::new(DuplexPipe::new(incoming));

@@ -122,7 +122,30 @@ impl DeckPadApp {
                     } else {
                         self.backend_name.as_str()
                     };
-                    if is_headless {
+                    let mode = if is_headless {
+                        "Headless background service"
+                    } else {
+                        "Managed by DeckPad app"
+                    };
+                    if let Some(err) = self.audio_error.as_deref() {
+                        (
+                            format!("Audio Error · {backend}"),
+                            colors::ERROR,
+                            format!(
+                                "{mode} connected ({}), but the audio output stream reported an error: {err}",
+                                self.ipc.endpoint()
+                            ),
+                        )
+                    } else if !self.audio_stream_active {
+                        (
+                            format!("No Audio Output · {backend}"),
+                            colors::WARNING,
+                            format!(
+                                "{mode} connected ({}), but no live speaker output stream is running. Check the audio output device in Settings.",
+                                self.ipc.endpoint()
+                            ),
+                        )
+                    } else if is_headless {
                         (
                             format!("Headless Service · {backend}"),
                             colors::CONNECTED,

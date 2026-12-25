@@ -307,6 +307,7 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
 pub fn button_in_rect(
     ui: &mut Ui,
     rect: Rect,
+    id_salt: impl egui::AsIdSalt,
     label: &str,
     kind: ButtonKind,
     enabled: bool,
@@ -316,7 +317,7 @@ pub fn button_in_rect(
     } else {
         Sense::hover()
     };
-    let response = ui.interact(rect, ui.next_auto_id(), sense);
+    let response = ui.interact(rect, ui.make_persistent_id(id_salt), sense);
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let (fill, text_color) = button_colors(kind, enabled, hovered, pressed);
