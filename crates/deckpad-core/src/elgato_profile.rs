@@ -12,7 +12,7 @@
 use crate::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual, MediaKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -200,23 +200,37 @@ fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), ElgatoProfileErro
 }
 
 fn find_sd_profile_root(extracted: &Path) -> Option<PathBuf> {
-    if extracted.join("manifest.json").is_file() {
-        return Some(extracted.to_path_buf());
+    const MAX_DEPTH: usize = 6;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((0usize, extracted.to_path_buf()));
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+
+    while let Some((depth, dir)) = queue.pop_front() {
+        if dir.join("manifest.json").is_file() {
+            candidates.push((depth, dir.clone()));
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    queue.push_back((depth + 1, path));
+                }
+            }
+        }
     }
-    let mut candidates: Vec<PathBuf> = fs::read_dir(extracted)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir() && path.join("manifest.json").is_file())
-        .collect();
-    candidates.sort_by_key(|path| {
+
+    candidates.sort_by_key(|(depth, path)| {
         let is_sd_profile = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("sdProfile"));
-        (!is_sd_profile, path.clone())
+        let has_profiles_dir = path.join("Profiles").is_dir();
+        (!is_sd_profile, !has_profiles_dir, *depth, path.clone())
     });
-    candidates.into_iter().next()
+    candidates.into_iter().next().map(|(_, path)| path)
 }
 
 /// Copy icons extracted from an archive into a persistent cache so imported
@@ -294,45 +308,88 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
     let (_rows, cols) = device_kind.grid_size();
 
     let profiles_subdir = profile_dir.join("Profiles");
-    let mut page_dirs: Vec<(String, PathBuf)> = Vec::new();
-
-    if let Some(pages) = &root_manifest.pages {
-        for page_id in &pages.pages {
-            if !is_single_normal_component(page_id) {
+    // Manifests reference page UUIDs in lowercase while `Profiles/` folders are often uppercase,
+    // so index folders case-insensitively.
+    let mut profile_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if profiles_subdir.is_dir() {
+        for entry in fs::read_dir(&profiles_subdir)?.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || !path.join("manifest.json").is_file() {
                 continue;
             }
-            let candidate = profiles_subdir.join(page_id);
-            if candidate.is_dir() {
-                page_dirs.push((page_id.clone(), candidate));
+            if let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) {
+                profile_dirs.insert(folder_name.to_ascii_lowercase(), path);
             }
         }
     }
+    let find_page_dir = |page_id: &str| -> Option<(String, PathBuf)> {
+        if !is_single_normal_component(page_id) {
+            return None;
+        }
+        let key = page_id.to_ascii_lowercase();
+        let dir = profile_dirs.get(&key)?;
+        Some((key, dir.clone()))
+    };
 
-    // Fallback: if Pages.Pages was empty or missing, scan `Profiles/` subdirectories.
-    if page_dirs.is_empty() && profiles_subdir.is_dir() {
-        let mut discovered: Vec<(String, PathBuf)> = fs::read_dir(&profiles_subdir)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join("manifest.json").is_file())
-            .map(|p| {
-                let id = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("page")
-                    .to_string();
-                (id, p)
-            })
+    // Prefer `Pages.Pages`; `Pages.Default` is often an empty template page.
+    let mut primary_ids: Vec<String> = Vec::new();
+    if let Some(pages) = &root_manifest.pages {
+        for page_id in &pages.pages {
+            if !primary_ids.iter().any(|id| id.eq_ignore_ascii_case(page_id)) {
+                primary_ids.push(page_id.clone());
+            }
+        }
+        if !primary_ids.iter().any(|id| find_page_dir(id).is_some()) {
+            primary_ids.clear();
+            for fallback in [pages.default_page.as_deref(), pages.current_page.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if !primary_ids.iter().any(|id| id.eq_ignore_ascii_case(fallback)) {
+                    primary_ids.push(fallback.to_string());
+                }
+            }
+        }
+    }
+    let mut primary_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for page_id in &primary_ids {
+        if let Some(found) = find_page_dir(page_id)
+            && !primary_dirs.iter().any(|(key, _)| key == &found.0)
+        {
+            primary_dirs.push(found);
+        }
+    }
+    // Fallback: if no manifest page reference resolved, scan `Profiles/` subdirectories.
+    if primary_dirs.is_empty() {
+        primary_dirs = profile_dirs
+            .iter()
+            .map(|(key, dir)| (key.clone(), dir.clone()))
             .collect();
-        discovered.sort_by(|a, b| a.0.cmp(&b.0));
-        page_dirs = discovered;
     }
 
-    let mut pages = Vec::new();
-    for (idx, (page_folder_id, page_dir)) in page_dirs.iter().enumerate() {
+    let mut work: Vec<ElgatoPendingPage> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    for (idx, (key, dir)) in primary_dirs.into_iter().enumerate() {
+        let id = Uuid::parse_str(&key).unwrap_or_else(|_| Uuid::new_v4());
+        index_by_key.insert(key.clone(), idx);
+        work.push(ElgatoPendingPage {
+            dir,
+            name: format!("Page {}", idx + 1),
+            parent: None,
+            id,
+        });
+    }
+
+    let mut pages = Vec::with_capacity(work.len());
+    let mut folder_count = 0usize;
+    let mut cursor = 0usize;
+    while cursor < work.len() {
+        let page_dir = work[cursor].dir.clone();
+        let parent_idx = work[cursor].parent;
+        let page_id = work[cursor].id;
+        let page_name = work[cursor].name.clone();
+
         let page_manifest_path = page_dir.join("manifest.json");
-        if !page_manifest_path.is_file() {
-            continue;
-        }
         let raw = fs::read_to_string(&page_manifest_path)?;
         let parsed: ElgatoPageManifest =
             serde_json::from_str(&raw).map_err(|source| ElgatoProfileError::Json {
@@ -341,24 +398,65 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
             })?;
 
         let mut keys = BTreeMap::new();
-        for controller in parsed.controllers {
+        for controller in parsed.controllers.unwrap_or_default() {
             if controller.kind.as_deref().is_some_and(|k| k != "Keypad") {
                 continue;
             }
-            for (coord, action_obj) in controller.actions {
-                if let Some(key_index) = parse_elgato_coord(&coord, cols) {
-                    let key = convert_elgato_action(&action_obj, page_dir);
-                    keys.insert(key_index, key);
+            for (coord, action_obj) in controller.actions.unwrap_or_default() {
+                let Some(key_index) = parse_elgato_coord(&coord, cols) else {
+                    continue;
+                };
+                let mut child_page: Option<(usize, String)> = None;
+                if action_obj.uuid == OPEN_CHILD_UUID {
+                    let target = action_obj
+                        .settings
+                        .get("ProfileUUID")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Some((child_key, child_dir)) = find_page_dir(target) {
+                        let child_idx = match index_by_key.get(&child_key) {
+                            Some(&existing) => existing,
+                            None => {
+                                folder_count += 1;
+                                let idx = work.len();
+                                let button_title = action_obj
+                                    .states
+                                    .first()
+                                    .map(|s| s.title.trim())
+                                    .filter(|t| !t.is_empty());
+                                let folder_name = button_title
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("Folder {folder_count}"));
+                                let child_id = Uuid::parse_str(&child_key)
+                                    .unwrap_or_else(|_| Uuid::new_v4());
+                                index_by_key.insert(child_key.clone(), idx);
+                                work.push(ElgatoPendingPage {
+                                    dir: child_dir,
+                                    name: folder_name,
+                                    parent: Some(cursor),
+                                    id: child_id,
+                                });
+                                idx
+                            }
+                        };
+                        child_page = Some((child_idx, work[child_idx].name.clone()));
+                    }
                 }
+                let ctx = ElgatoActionContext {
+                    parent_page: parent_idx,
+                    child_page,
+                };
+                let key = convert_elgato_action(&action_obj, &page_dir, &ctx);
+                keys.insert(key_index, key);
             }
         }
 
-        let page_id = Uuid::parse_str(page_folder_id).unwrap_or_else(|_| Uuid::new_v4());
         pages.push(DeckPage {
             id: page_id,
-            name: format!("Page {}", idx + 1),
+            name: page_name,
             keys,
         });
+        cursor += 1;
     }
 
     if pages.is_empty() {
@@ -375,6 +473,13 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
         device_kind,
         pages,
     })
+}
+
+struct ElgatoPendingPage {
+    dir: PathBuf,
+    name: String,
+    parent: Option<usize>,
+    id: Uuid,
 }
 
 /// Export a DeckPad [`DeckProfile`] as an Elgato `.sdProfile` directory or
@@ -554,14 +659,30 @@ struct ElgatoDeviceMeta {
 
 #[derive(Debug, Deserialize)]
 struct ElgatoPagesMeta {
-    #[serde(rename = "Pages", default)]
+    #[serde(rename = "Current", default)]
+    current_page: Option<String>,
+    #[serde(rename = "Default", default)]
+    default_page: Option<String>,
+    #[serde(
+        rename = "Pages",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pages: Vec<String>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
 struct ElgatoPageManifest {
     #[serde(rename = "Controllers", default)]
-    controllers: Vec<ElgatoController>,
+    controllers: Option<Vec<ElgatoController>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -569,34 +690,66 @@ struct ElgatoController {
     #[serde(rename = "Type", default)]
     kind: Option<String>,
     #[serde(rename = "Actions", default)]
-    actions: BTreeMap<String, ElgatoActionEntry>,
+    actions: Option<BTreeMap<String, ElgatoActionEntry>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct ElgatoActionEntry {
-    #[serde(rename = "UUID", default)]
+    #[serde(
+        rename = "UUID",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     uuid: String,
-    #[serde(rename = "Name", default)]
+    #[serde(
+        rename = "Name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     name: String,
-    #[serde(rename = "Settings", default)]
+    #[serde(
+        rename = "Settings",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     settings: Value,
-    #[serde(rename = "States", default)]
+    #[serde(
+        rename = "States",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     states: Vec<ElgatoActionState>,
-    #[serde(rename = "Actions", default)]
+    #[serde(
+        rename = "Actions",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     sub_actions: Vec<ElgatoSubActionGroup>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 struct ElgatoActionState {
-    #[serde(rename = "Title", default)]
+    #[serde(
+        rename = "Title",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     title: String,
-    #[serde(rename = "Image", default)]
+    #[serde(
+        rename = "Image",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     image: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 struct ElgatoSubActionGroup {
-    #[serde(rename = "Actions", default)]
+    #[serde(
+        rename = "Actions",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     actions: Vec<ElgatoActionEntry>,
 }
 
@@ -677,13 +830,42 @@ fn is_single_normal_component(value: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-fn convert_elgato_action(entry: &ElgatoActionEntry, page_dir: &Path) -> DeckKey {
+const OPEN_CHILD_UUID: &str = "com.elgato.streamdeck.profile.openchild";
+const BACK_TO_PARENT_UUID: &str = "com.elgato.streamdeck.profile.backtoparent";
+const SOUNDPAD_PLAY_UUID: &str = "com.barraider.soundpadplay";
+const SOUNDPAD_STOP_UUID: &str = "com.barraider.soundpadstop";
+
+#[derive(Default)]
+struct ElgatoActionContext {
+    parent_page: Option<usize>,
+    /// Resolved child page index plus the child folder page's name.
+    child_page: Option<(usize, String)>,
+}
+
+fn convert_elgato_action(
+    entry: &ElgatoActionEntry,
+    page_dir: &Path,
+    ctx: &ElgatoActionContext,
+) -> DeckKey {
     let first_state = entry.states.first();
+    let action = translate_elgato_action(entry, ctx);
+    let specific_label = match entry.uuid.as_str() {
+        OPEN_CHILD_UUID => ctx.child_page.as_ref().map(|(_, name)| name.clone()),
+        BACK_TO_PARENT_UUID => Some("Back".to_string()),
+        SOUNDPAD_STOP_UUID => Some("Stop".to_string()),
+        SOUNDPAD_PLAY_UUID => soundpad_sound_name(&entry.settings),
+        _ => None,
+    };
     let title = first_state
         .map(|s| s.title.trim())
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| entry.name.trim())
-        .to_string();
+        .map(str::to_string)
+        .or(specific_label)
+        .or_else(|| {
+            let name = entry.name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .unwrap_or_default();
 
     let icon_path = first_state
         .map(|s| s.image.trim())
@@ -697,7 +879,6 @@ fn convert_elgato_action(entry: &ElgatoActionEntry, page_dir: &Path) -> DeckKey 
             }
         });
 
-    let action = translate_elgato_action(entry);
     DeckKey {
         visual: KeyVisual {
             label: if title.is_empty() {
@@ -714,9 +895,54 @@ fn convert_elgato_action(entry: &ElgatoActionEntry, page_dir: &Path) -> DeckKey 
     }
 }
 
-fn translate_elgato_action(entry: &ElgatoActionEntry) -> DeckAction {
+fn soundpad_sound_name(settings: &Value) -> Option<String> {
+    let index = match settings.get("soundIndex")? {
+        Value::String(s) => s.trim().parse::<i64>().ok()?,
+        Value::Number(n) => n.as_i64()?,
+        _ => return None,
+    };
+    let sounds = settings.get("sounds")?.as_array()?;
+    sounds.iter().find_map(|sound| {
+        let sound_index = match sound.get("soundIndex")? {
+            Value::String(s) => s.trim().parse::<i64>().ok()?,
+            Value::Number(n) => n.as_i64()?,
+            _ => return None,
+        };
+        if sound_index != index {
+            return None;
+        }
+        sound
+            .get("soundName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn plugin_action(entry: &ElgatoActionEntry) -> DeckAction {
+    DeckAction::PluginAction {
+        uuid: entry.uuid.clone(),
+        name: if entry.name.is_empty() {
+            entry.uuid.clone()
+        } else {
+            entry.name.clone()
+        },
+        settings: entry.settings.clone(),
+    }
+}
+
+fn translate_elgato_action(entry: &ElgatoActionEntry, ctx: &ElgatoActionContext) -> DeckAction {
     let uuid = entry.uuid.as_str();
     match uuid {
+        OPEN_CHILD_UUID => match &ctx.child_page {
+            Some((page_index, _)) => DeckAction::SwitchPage {
+                page_index: *page_index,
+            },
+            None => plugin_action(entry),
+        },
+        SOUNDPAD_PLAY_UUID => plugin_action(entry),
+        SOUNDPAD_STOP_UUID => DeckAction::StopAll,
         "com.elgato.streamdeck.system.hotkey" => {
             let chord = extract_elgato_hotkey(&entry.settings);
             DeckAction::SendHotkey { chord }
@@ -787,25 +1013,20 @@ fn translate_elgato_action(entry: &ElgatoActionEntry) -> DeckAction {
                 .sub_actions
                 .iter()
                 .flat_map(|group| group.actions.iter())
-                .map(translate_elgato_action)
+                .map(|sub| translate_elgato_action(sub, &ElgatoActionContext::default()))
                 .collect();
             DeckAction::MultiAction { actions }
         }
-        "com.elgato.streamdeck.profile.backtoparent" => DeckAction::NavigateBack,
+        BACK_TO_PARENT_UUID => match ctx.parent_page {
+            Some(page_index) => DeckAction::SwitchPage { page_index },
+            None => DeckAction::NavigateBack,
+        },
         "com.elgato.streamdeck.page.next" => DeckAction::SwitchPage { page_index: 1 },
         "com.elgato.streamdeck.page.previous" => DeckAction::SwitchPage { page_index: 0 },
         "dev.seblov.deckpad.stop-all" => DeckAction::StopAll,
         "dev.seblov.deckpad.toggle-pause" => DeckAction::TogglePause,
         "dev.seblov.deckpad.toggle-mic-mute" => DeckAction::ToggleMicMute,
-        _ => DeckAction::PluginAction {
-            uuid: entry.uuid.clone(),
-            name: if entry.name.is_empty() {
-                entry.uuid.clone()
-            } else {
-                entry.name.clone()
-            },
-            settings: entry.settings.clone(),
-        },
+        _ => plugin_action(entry),
     }
 }
 
@@ -1338,6 +1559,319 @@ mod tests {
         );
 
         let _ = fs::remove_file(&outside_file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_stream_deck_7_nested_profile_with_pages_priority_and_case_insensitive_folders() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("deckpad-sd7-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let profile_uuid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890";
+        let main_page_id = "11111111-2222-3333-4444-555555555555";
+        let empty_page_id = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let template_page_id = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+        let root_manifest = format!(
+            r#"{{
+                "Device": {{ "Model": "20GAT9901", "UUID": "" }},
+                "Name": "XL Stream Deck 7",
+                "Pages": {{
+                    "Current": "00000000-0000-0000-0000-000000000000",
+                    "Default": "{template_page_id}",
+                    "Pages": ["{main_page_id}", "{empty_page_id}"]
+                }},
+                "Version": "3.0"
+            }}"#
+        );
+        let main_page_manifest = r#"{
+            "Controllers": [{
+                "Type": "Keypad",
+                "Actions": {
+                    "0,0": {
+                        "UUID": "com.elgato.streamdeck.system.hotkey",
+                        "Name": "Hotkey",
+                        "Settings": { "chord": "Ctrl+Shift+M" },
+                        "States": [{ "Title": "Mute" }]
+                    }
+                }
+            }]
+        }"#;
+        let empty_page_manifest = r#"{
+            "Controllers": [{
+                "Type": "Keypad",
+                "Actions": null
+            }]
+        }"#;
+        let template_page_manifest = r#"{
+            "Controllers": [{
+                "Type": "Keypad",
+                "Actions": {
+                    "0,0": {
+                        "UUID": "com.elgato.streamdeck.system.hotkey",
+                        "Name": "Hotkey",
+                        "Settings": { "chord": "Ctrl+T" },
+                        "States": [{ "Title": "Template Only" }]
+                    }
+                }
+            }]
+        }"#;
+
+        let options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let archive_path = dir.join("xl-7.streamDeckProfile");
+        {
+            let mut zip = ZipWriter::new(fs::File::create(&archive_path).unwrap());
+            zip.start_file("package.json", options).unwrap();
+            zip.write_all(br#"{"AppVersion":"7.1.0.22321","FormatVersion":1}"#)
+                .unwrap();
+            let nested = format!("Profiles/{profile_uuid}.sdProfile");
+            zip.start_file(format!("{nested}/manifest.json"), options)
+                .unwrap();
+            zip.write_all(root_manifest.as_bytes()).unwrap();
+            // Manifest page IDs are lowercase; folders on disk are uppercase.
+            for (page_id, manifest) in [
+                (main_page_id, main_page_manifest),
+                (empty_page_id, empty_page_manifest),
+                (template_page_id, template_page_manifest),
+            ] {
+                zip.start_file(
+                    format!("{nested}/Profiles/{}/manifest.json", page_id.to_uppercase()),
+                    options,
+                )
+                .unwrap();
+                zip.write_all(manifest.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let imported = import_sd_profile(&archive_path).unwrap();
+        assert_eq!(imported.name, "XL Stream Deck 7");
+        assert_eq!(imported.device_kind, DeckDeviceKind::ElgatoXl);
+        assert_eq!(imported.pages.len(), 2);
+        assert_eq!(imported.pages[0].keys[&0].visual.label, "Mute");
+        assert!(imported.pages[1].keys.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_folder_pages_and_barraider_soundpad_actions() {
+        let dir = std::env::temp_dir().join(format!("deckpad-sd7-folders-{}", Uuid::new_v4()));
+        let profile_dir = dir.join("SoundPad.sdProfile");
+        let profiles = profile_dir.join("Profiles");
+        let empty_page = "5e2ad336-d642-425d-bf49-682613c6b7f5";
+        let main_page = "dec69a6e-9223-4eee-9e6d-ef684a708bed";
+        let child_page = "3cf43d8e-3fed-4ed1-8901-ad6447a0ac8b";
+        let untitled_page = "d22c198c-5388-421f-9be8-52ebc973f95a";
+        for id in [empty_page, main_page, child_page, untitled_page] {
+            fs::create_dir_all(profiles.join(id.to_uppercase())).unwrap();
+        }
+
+        fs::write(
+            profile_dir.join("manifest.json"),
+            format!(
+                r#"{{
+                    "Device": {{ "Model": "20GAT9901", "UUID": "b5fc37eb-617b-48cc-a72d-23ff06c8873b" }},
+                    "Name": "SoundPad",
+                    "Pages": {{
+                        "Current": "00000000-0000-0000-0000-000000000000",
+                        "Default": "{empty_page}",
+                        "Pages": ["{main_page}"]
+                    }},
+                    "Version": "3.0"
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            profiles.join(empty_page.to_uppercase()).join("manifest.json"),
+            r#"{"Controllers":[{"Actions":null,"Type":"Keypad"}],"Icon":"","Name":""}"#,
+        )
+        .unwrap();
+        fs::write(
+            profiles.join(main_page.to_uppercase()).join("manifest.json"),
+            format!(
+                r#"{{
+                    "Controllers": [{{
+                        "Type": "Keypad",
+                        "Actions": {{
+                            "0,0": {{
+                                "UUID": "com.elgato.streamdeck.profile.openchild",
+                                "Name": "Create Folder",
+                                "Settings": {{ "ProfileUUID": "{child_page}" }},
+                                "States": [{{ "Title": "MeMe" }}]
+                            }},
+                            "1,0": {{
+                                "UUID": "com.elgato.streamdeck.profile.openchild",
+                                "Name": "Create Folder",
+                                "Settings": {{ "ProfileUUID": "{untitled_page}" }},
+                                "States": [{{ "Title": " \n " }}]
+                            }},
+                            "2,0": {{
+                                "UUID": "com.elgato.streamdeck.profile.openchild",
+                                "Name": "Create Folder",
+                                "Settings": {{ "ProfileUUID": "../evil" }},
+                                "States": [{{ "Title": "Escapes" }}]
+                            }},
+                            "3,0": {{
+                                "UUID": "com.elgato.streamdeck.profile.openchild",
+                                "Name": "Create Folder",
+                                "Settings": {{ "ProfileUUID": "99999999-9999-9999-9999-999999999999" }},
+                                "States": [{{ "Title": "Missing" }}]
+                            }},
+                            "4,0": {{
+                                "UUID": "com.barraider.soundpadstop",
+                                "Name": "Stop",
+                                "Settings": null,
+                                "States": null,
+                                "Actions": null
+                            }},
+                            "5,0": {{
+                                "UUID": null,
+                                "Name": "Null UUID",
+                                "Settings": null,
+                                "States": null
+                            }}
+                        }}
+                    }}]
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            profiles.join(child_page.to_uppercase()).join("manifest.json"),
+            format!(
+                r#"{{
+                    "Controllers": [{{
+                        "Type": "Keypad",
+                        "Actions": {{
+                            "0,0": {{
+                                "UUID": "com.elgato.streamdeck.profile.backtoparent",
+                                "Name": "Open Folder",
+                                "Settings": null,
+                                "States": [{{ "Title": null }}]
+                            }},
+                            "1,0": {{
+                                "UUID": "com.barraider.soundpadplay",
+                                "Name": "Play Sound",
+                                "Settings": {{
+                                    "soundIndex": "130",
+                                    "sounds": [
+                                        {{ "soundIndex": 77, "soundName": "Other" }},
+                                        {{ "soundIndex": 130, "soundName": "Savage Killers" }}
+                                    ]
+                                }},
+                                "States": [{{ "Title": null }}]
+                            }},
+                            "2,0": {{
+                                "UUID": "com.barraider.soundpadplay",
+                                "Name": "Play Sound",
+                                "Settings": {{
+                                    "soundIndex": 77,
+                                    "sounds": [{{ "soundIndex": 77, "soundName": "Other" }}]
+                                }},
+                                "States": [{{ "Title": "Custom Title" }}]
+                            }},
+                            "3,0": {{
+                                "UUID": "com.barraider.soundpadplay",
+                                "Name": "Play Sound",
+                                "Settings": {{
+                                    "soundIndex": "404",
+                                    "sounds": [{{ "soundIndex": 130, "soundName": "Savage Killers" }}]
+                                }},
+                                "States": [{{ "Title": "  " }}]
+                            }},
+                            "4,0": {{
+                                "UUID": "com.elgato.streamdeck.profile.openchild",
+                                "Name": "Create Folder",
+                                "Settings": {{ "ProfileUUID": "{main_upper}" }},
+                                "States": [{{ "Title": "Back to Main" }}]
+                            }}
+                        }}
+                    }}]
+                }}"#,
+                main_upper = main_page.to_uppercase()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            profiles.join(untitled_page.to_uppercase()).join("manifest.json"),
+            r#"{
+                "Controllers": [{
+                    "Type": "Keypad",
+                    "Actions": {
+                        "0,0": {
+                            "UUID": "com.elgato.streamdeck.profile.backtoparent",
+                            "States": [{ "Title": "" }]
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let imported = import_sd_profile(&profile_dir).unwrap();
+        assert_eq!(imported.name, "SoundPad");
+        assert_eq!(imported.device_kind, DeckDeviceKind::ElgatoXl);
+        assert_eq!(imported.pages.len(), 3);
+        assert_eq!(imported.pages[0].name, "Page 1");
+        assert_eq!(imported.pages[1].name, "MeMe");
+        assert_eq!(imported.pages[2].name, "Folder 2");
+
+        let main = &imported.pages[0];
+        assert_eq!(main.keys[&0].visual.label, "MeMe");
+        assert_eq!(
+            main.keys[&0].action,
+            DeckAction::SwitchPage { page_index: 1 }
+        );
+        assert_eq!(main.keys[&1].visual.label, "Folder 2");
+        assert_eq!(
+            main.keys[&1].action,
+            DeckAction::SwitchPage { page_index: 2 }
+        );
+        assert_eq!(main.keys[&2].visual.label, "Escapes");
+        assert!(matches!(
+            &main.keys[&2].action,
+            DeckAction::PluginAction { uuid, .. } if uuid == OPEN_CHILD_UUID
+        ));
+        assert!(matches!(
+            &main.keys[&3].action,
+            DeckAction::PluginAction { uuid, .. } if uuid == OPEN_CHILD_UUID
+        ));
+        assert_eq!(main.keys[&4].action, DeckAction::StopAll);
+        assert_eq!(main.keys[&4].visual.label, "Stop");
+        assert!(matches!(
+            &main.keys[&5].action,
+            DeckAction::PluginAction { uuid, .. } if uuid.is_empty()
+        ));
+
+        let child = &imported.pages[1];
+        assert_eq!(
+            child.keys[&0].action,
+            DeckAction::SwitchPage { page_index: 0 }
+        );
+        assert_eq!(child.keys[&0].visual.label, "Back");
+        assert_eq!(child.keys[&1].visual.label, "Savage Killers");
+        assert!(matches!(
+            &child.keys[&1].action,
+            DeckAction::PluginAction { uuid, .. } if uuid == SOUNDPAD_PLAY_UUID
+        ));
+        assert_eq!(child.keys[&2].visual.label, "Custom Title");
+        assert_eq!(child.keys[&3].visual.label, "Play Sound");
+        assert_eq!(child.keys[&4].visual.label, "Back to Main");
+        assert_eq!(
+            child.keys[&4].action,
+            DeckAction::SwitchPage { page_index: 0 }
+        );
+
+        let untitled = &imported.pages[2];
+        assert_eq!(
+            untitled.keys[&0].action,
+            DeckAction::SwitchPage { page_index: 0 }
+        );
+        assert_eq!(untitled.keys[&0].visual.label, "Back");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
