@@ -7,6 +7,10 @@ use deckpad_core::ipc::{
     PhysicalDeckInfo,
 };
 use deckpad_core::sound::{RoutingTarget, SoundId};
+use deckpad_core::updater::{
+    CURRENT_VERSION, InstallKind, UpdateCheckResult, check_for_updates, download_and_apply_update,
+    format_bytes,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "deckpad", about = "CLI client for deckpad-daemon")]
@@ -75,11 +79,17 @@ enum Command {
     ResetDeck { deck_id: String },
     /// Fetch the daemon's current configuration.
     Config,
+    /// Check GitHub Releases for a newer DeckPad version (and optionally download/install it).
+    Update {
+        /// Download and launch/apply the matching installer if a newer release is available.
+        #[arg(long)]
+        install: bool,
+    },
 }
 
 impl Command {
-    fn into_daemon_command(self) -> DaemonCommand {
-        match self {
+    fn into_daemon_command(self) -> Option<DaemonCommand> {
+        Some(match self {
             Command::Ping => DaemonCommand::Ping,
             Command::Status => DaemonCommand::GetStatus,
             Command::Play { index, routing } => DaemonCommand::PlayIndex { index, routing },
@@ -106,7 +116,8 @@ impl Command {
             Command::PushDeck { deck_id } => DaemonCommand::PushDeckToHardware { deck_id },
             Command::ResetDeck { deck_id } => DaemonCommand::ResetPhysicalDeck { deck_id },
             Command::Config => DaemonCommand::GetConfig,
-        }
+            Command::Update { .. } => return None,
+        })
     }
 }
 
@@ -232,6 +243,67 @@ fn format_physical_decks(decks: &[PhysicalDeckInfo], elgato_software_running: bo
     lines.join("\n")
 }
 
+fn run_update(install: bool, json: bool) -> Result<()> {
+    let kind = InstallKind::detect();
+    let check = check_for_updates()?;
+    if json && !install {
+        println!("{}", serde_json::to_string(&check)?);
+        return Ok(());
+    }
+    match check {
+        UpdateCheckResult::UpToDate {
+            current,
+            latest,
+            release_url,
+        } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "status": "up_to_date",
+                        "current": current.to_string(),
+                        "latest": latest.to_string(),
+                        "release_url": release_url,
+                    }))?
+                );
+            } else {
+                println!("DeckPad v{current} is up to date (latest: v{latest}).");
+            }
+        }
+        UpdateCheckResult::UpdateAvailable { current, release } => {
+            if !install {
+                println!(
+                    "Update available: v{current} -> {} ({})",
+                    release.tag_name, release.html_url
+                );
+                if let Some(asset) = &release.matched_asset {
+                    println!(
+                        "Matched asset for {}: {} ({})",
+                        kind.label(),
+                        asset.name,
+                        format_bytes(asset.size)
+                    );
+                    println!("Run `deckpad-cli update --install` to download and apply it.");
+                } else {
+                    println!(
+                        "No matching asset for {} (current version: v{CURRENT_VERSION}). Download from: {}",
+                        kind.label(),
+                        release.html_url
+                    );
+                }
+                return Ok(());
+            }
+            let outcome = download_and_apply_update(&release, kind)?;
+            if json {
+                println!("{}", serde_json::to_string(&outcome)?);
+            } else {
+                println!("{}", outcome.message);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let Cli {
         endpoint,
@@ -239,7 +311,14 @@ fn main() -> Result<()> {
         dry_run,
         command,
     } = Cli::parse();
-    let command = command.into_daemon_command();
+
+    if let Command::Update { install } = command {
+        return run_update(install, json);
+    }
+
+    let command = command
+        .into_daemon_command()
+        .expect("non-update commands map to DaemonCommand");
 
     if dry_run {
         let output = if json {
@@ -272,6 +351,7 @@ mod tests {
             .expect("parse cli args")
             .command
             .into_daemon_command()
+            .expect("expected daemon command")
     }
 
     #[test]
@@ -280,7 +360,10 @@ mod tests {
         assert_eq!(cli.endpoint, default_ipc_endpoint());
         assert!(cli.json);
         assert!(cli.dry_run);
-        assert_eq!(cli.command.into_daemon_command(), DaemonCommand::GetStatus);
+        assert_eq!(
+            cli.command.into_daemon_command(),
+            Some(DaemonCommand::GetStatus)
+        );
     }
 
     #[test]
@@ -293,7 +376,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(before.endpoint, r"\\.\pipe\custom");
-        assert_eq!(before.command.into_daemon_command(), DaemonCommand::Ping);
+        assert_eq!(before.command.into_daemon_command(), Some(DaemonCommand::Ping));
 
         let after = Cli::try_parse_from([
             "deckpad",
@@ -303,7 +386,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(after.endpoint, r"\\.\pipe\custom");
-        assert_eq!(after.command.into_daemon_command(), DaemonCommand::Ping);
+        assert_eq!(after.command.into_daemon_command(), Some(DaemonCommand::Ping));
     }
 
     #[test]

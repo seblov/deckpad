@@ -47,9 +47,29 @@ pub fn default_config_path() -> Option<PathBuf> {
     }
 }
 
+/// How DeckPad runs its audio & Stream Deck engine (`deckpad-daemon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    /// Start the audio/hardware engine automatically with the DeckPad GUI and stop it on exit.
+    #[default]
+    AppManaged,
+    /// Run the audio/hardware engine as an independent headless background service that stays
+    /// active even after closing the DeckPad GUI window.
+    HeadlessService,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    #[serde(default)]
+    pub mode: RuntimeMode,
+}
+
 /// Persistent user configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
     pub audio: AudioConfig,
     pub hotkeys: HotkeyConfig,
     pub obs: ObsConfig,
@@ -94,6 +114,7 @@ pub struct CompatibilityConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            runtime: RuntimeConfig::default(),
             audio: AudioConfig {
                 input_device: None,
                 output_device: None,

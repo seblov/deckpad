@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DeckPad
+GenericName=Soundboard & Stream Deck Controller
+Comment=Cross-platform Rust soundboard and Elgato Stream Deck controller
+Exec=deckpad-gui
+Icon=deckpad
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+StartupNotify=true
+StartupWMClass=deckpad-gui

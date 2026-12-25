@@ -3,11 +3,13 @@
 use super::{field_label, hairline, secondary_text, section_heading};
 use crate::app::{
     DeckPadApp, NORMALIZE_MAX_LUFS, NORMALIZE_MIN_LUFS, NORMALIZE_SOUNDPAD_OFFSET, NormalizeUnit,
-    playback_mode_label, routing_label,
+    UpdateUiState, playback_mode_label, routing_label,
 };
 use crate::theme::{self, ButtonKind, colors};
+use deckpad_core::config::RuntimeMode;
 use deckpad_core::ipc::IpcAudioDevice;
 use deckpad_core::sound::{PlaybackMode, RoutingTarget};
+use deckpad_core::updater::{CURRENT_VERSION, RELEASES_PAGE_URL, format_bytes};
 use eframe::egui::{self, Margin, RichText, ScrollArea, Vec2};
 
 fn device_option_label(device: &IpcAudioDevice) -> String {
@@ -82,6 +84,14 @@ impl DeckPadApp {
                     .show(ui, |ui| {
                         ui.set_max_width(780.0);
 
+                        section_heading(ui, "Run mode (GUI vs. headless)");
+                        ui.add_space(8.0);
+                        self.ui_runtime_mode_settings(ui);
+
+                        ui.add_space(12.0);
+                        hairline(ui);
+                        ui.add_space(16.0);
+
                         section_heading(ui, "Audio input & output");
                         ui.add_space(8.0);
                         self.ui_audio_settings(ui);
@@ -109,6 +119,14 @@ impl DeckPadApp {
                         section_heading(ui, "Integrations");
                         ui.add_space(8.0);
                         self.ui_integration_settings(ui);
+
+                        ui.add_space(12.0);
+                        hairline(ui);
+                        ui.add_space(16.0);
+
+                        section_heading(ui, "Updates");
+                        ui.add_space(8.0);
+                        self.ui_update_settings(ui);
 
                         ui.add_space(20.0);
                         hairline(ui);
@@ -204,9 +222,81 @@ impl DeckPadApp {
             ui.add_space(6.0);
             secondary_text(
                 ui,
-                "Standalone mode lists real local audio devices; start deckpad-daemon to apply routing.",
+                "Showing local audio devices. Start the DeckPad engine above to apply live audio routing.",
             );
         }
+    }
+
+    fn ui_runtime_mode_settings(&mut self, ui: &mut egui::Ui) {
+        let mode = self.config.runtime.mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            if theme::choice_button(
+                ui,
+                "With DeckPad App (GUI)",
+                mode == RuntimeMode::AppManaged,
+            )
+            .clicked()
+            {
+                self.set_runtime_mode(RuntimeMode::AppManaged);
+            }
+            if theme::choice_button(
+                ui,
+                "Headless Background Service",
+                mode == RuntimeMode::HeadlessService,
+            )
+            .clicked()
+            {
+                self.set_runtime_mode(RuntimeMode::HeadlessService);
+            }
+        });
+        ui.add_space(6.0);
+        match self.config.runtime.mode {
+            RuntimeMode::AppManaged => {
+                secondary_text(
+                    ui,
+                    "DeckPad starts its audio & Stream Deck engine automatically when you open the app and stops it when you close the window.",
+                );
+            }
+            RuntimeMode::HeadlessService => {
+                secondary_text(
+                    ui,
+                    "Runs the audio & Stream Deck engine as an independent background service (deckpad-daemon) so hotkeys, audio, and physical Stream Decks keep working even when this window is closed.",
+                );
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+            if self.ipc.is_connected() {
+                ui.label(
+                    RichText::new(format!(
+                        "Engine running ({})",
+                        if self.backend_name.is_empty() {
+                            "connected"
+                        } else {
+                            &self.backend_name
+                        }
+                    ))
+                    .small()
+                    .color(colors::CONNECTED),
+                );
+            } else {
+                let start_label = if self.config.runtime.mode == RuntimeMode::HeadlessService {
+                    "Start Headless Service"
+                } else {
+                    "Start Engine"
+                };
+                if theme::button(ui, start_label, ButtonKind::Primary, true).clicked() {
+                    self.start_engine();
+                }
+                if theme::button(ui, "Connect to Running Service", ButtonKind::Secondary, true)
+                    .clicked()
+                {
+                    self.reconnect_daemon();
+                }
+            }
+        });
     }
 
     fn ui_playback_settings(&mut self, ui: &mut egui::Ui) {
@@ -397,6 +487,137 @@ impl DeckPadApp {
             "Windows APO required; virtual-device fallback disabled."
         };
         secondary_text(ui, apo_status);
+    }
+
+    fn ui_update_settings(&mut self, ui: &mut egui::Ui) {
+        let busy = matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 8.0);
+            secondary_text(
+                ui,
+                format!(
+                    "Installed: v{CURRENT_VERSION} · Package: {}",
+                    self.install_kind.label()
+                ),
+            );
+            if theme::button(ui, "Check for Updates", ButtonKind::Secondary, !busy).clicked() {
+                self.check_for_updates_async();
+            }
+            if theme::button(ui, "Releases Page", ButtonKind::Secondary, true).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(RELEASES_PAGE_URL));
+            }
+        });
+
+        ui.add_space(8.0);
+        match self.update_state.clone() {
+            UpdateUiState::Idle => {
+                secondary_text(
+                    ui,
+                    "Checks GitHub Releases (seblov/deckpad) for newer installers.",
+                );
+            }
+            UpdateUiState::Checking => {
+                secondary_text(ui, "Checking GitHub Releases...");
+            }
+            UpdateUiState::UpToDate {
+                latest,
+                release_url,
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("DeckPad is up to date (v{latest})."))
+                            .small()
+                            .color(colors::CONNECTED),
+                    );
+                    if ui.small_button("View release").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(release_url));
+                    }
+                });
+            }
+            UpdateUiState::Available(release) => {
+                ui.label(
+                    RichText::new(format!(
+                        "New version available: {} ({})",
+                        release.tag_name, release.name
+                    ))
+                    .small()
+                    .color(colors::ACCENT),
+                );
+                if let Some(asset) = &release.matched_asset {
+                    ui.add_space(4.0);
+                    secondary_text(
+                        ui,
+                        format!(
+                            "Matched installer: {} ({})",
+                            asset.name,
+                            format_bytes(asset.size)
+                        ),
+                    );
+                } else {
+                    ui.add_space(4.0);
+                    secondary_text(
+                        ui,
+                        "No automatic installer asset matched this platform; open the release page to download manually.",
+                    );
+                }
+                if !release.body.trim().is_empty() {
+                    ui.add_space(4.0);
+                    let preview: String = release
+                        .body
+                        .lines()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    secondary_text(ui, preview);
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                    if release.matched_asset.is_some()
+                        && theme::button(ui, "Download & Install Update", ButtonKind::Primary, true)
+                            .clicked()
+                    {
+                        self.download_and_install_update_async(release.clone());
+                    }
+                    if theme::button(ui, "Open Release Notes", ButtonKind::Secondary, true)
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab(release.html_url.clone()));
+                    }
+                });
+            }
+            UpdateUiState::Downloading { release } => {
+                let asset_name = release
+                    .matched_asset
+                    .as_ref()
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(&release.tag_name);
+                secondary_text(ui, format!("Downloading {asset_name}..."));
+            }
+            UpdateUiState::Applied(outcome) => {
+                let verified = if outcome.checksum_verified {
+                    " (SHA-256 verified)"
+                } else {
+                    ""
+                };
+                ui.label(
+                    RichText::new(format!("{}{verified}", outcome.message))
+                        .small()
+                        .color(colors::CONNECTED),
+                );
+            }
+            UpdateUiState::Error(err) => {
+                ui.label(
+                    RichText::new(format!("Update check failed: {err}"))
+                        .small()
+                        .color(colors::ERROR),
+                );
+            }
+        }
     }
 }
 

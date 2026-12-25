@@ -177,7 +177,7 @@ impl DeckPadApp {
             let message = if self.ipc.is_connected() {
                 "No physical Stream Decks detected. Connect a deck over USB and select Scan USB."
             } else {
-                "Standalone mode — connect deckpad-daemon to detect physical Stream Decks."
+                "Start the DeckPad engine to detect physical Stream Decks over USB."
             };
             secondary_text(ui, message);
         }
@@ -486,7 +486,7 @@ impl DeckPadApp {
                     ui.add_space(4.0);
                     secondary_text(
                         ui,
-                        "Connect deckpad-daemon to upload keys to the hardware deck.",
+                        "Start the DeckPad engine to upload keys to the hardware deck.",
                     );
                 }
                 ui.add_space(12.0);

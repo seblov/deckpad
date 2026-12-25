@@ -6,3 +6,4 @@ pub mod ipc;
 pub mod library;
 pub mod sound;
 pub mod spl;
+pub mod updater;

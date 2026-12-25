@@ -6,6 +6,7 @@ mod soundboard;
 
 use crate::app::{DAEMON_STATUS_POLL_INTERVAL, DeckPadApp, ViewTab};
 use crate::theme::{self, ButtonKind, colors};
+use deckpad_core::config::RuntimeMode;
 use eframe::egui::{
     self, Align, Layout, Margin, RichText, Sense, Stroke, Vec2,
 };
@@ -47,6 +48,7 @@ impl DeckPadApp {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         self.tick(now);
+        self.poll_updater(&ctx);
         if self.has_activity() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -103,27 +105,57 @@ impl DeckPadApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
                 ui.add_space(8.0);
-                if theme::button(ui, "Reconnect", ButtonKind::Secondary, true).clicked() {
-                    self.reconnect_daemon();
+                let is_headless = self.config.runtime.mode == RuntimeMode::HeadlessService;
+                if !self.ipc.is_connected() {
+                    let button_label = if is_headless {
+                        "Start Service"
+                    } else {
+                        "Start Engine"
+                    };
+                    if theme::button(ui, button_label, ButtonKind::Primary, true).clicked() {
+                        self.start_engine();
+                    }
                 }
                 let (status, color, tooltip) = if self.ipc.is_connected() {
                     let backend = if self.backend_name.is_empty() {
-                        "daemon"
+                        "ready"
                     } else {
                         self.backend_name.as_str()
                     };
+                    if is_headless {
+                        (
+                            format!("Headless Service · {backend}"),
+                            colors::CONNECTED,
+                            format!(
+                                "Headless background service active ({}). Keeps audio, hotkeys, and Stream Decks running after closing this window.",
+                                self.ipc.endpoint()
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("Engine Ready · {backend}"),
+                            colors::CONNECTED,
+                            format!(
+                                "Managed by DeckPad app ({}). Switch to Headless Service in Settings to keep running after closing the window.",
+                                self.ipc.endpoint()
+                            ),
+                        )
+                    }
+                } else if is_headless {
                     (
-                        format!("Connected · {backend}"),
-                        colors::CONNECTED,
-                        format!("Connected to deckpad-daemon at {}", self.ipc.endpoint()),
+                        "Headless Service · Stopped".to_string(),
+                        colors::TEXT_SECONDARY,
+                        "Headless background service is stopped. Click Start Service to launch it in the background, or switch to App Mode in Settings.".to_string(),
                     )
                 } else {
                     let tooltip = match self.ipc.last_error() {
-                        Some(err) => format!("Standalone mode — {err}"),
-                        None => "Standalone mode — start deckpad-daemon and press Reconnect"
+                        Some(err) => format!(
+                            "Audio & hardware engine is not running ({err}). Click Start Engine to launch it."
+                        ),
+                        None => "Audio & hardware engine is not running. Click Start Engine to launch it."
                             .to_string(),
                     };
-                    ("Standalone".to_string(), colors::WARNING, tooltip)
+                    ("Engine Off".to_string(), colors::TEXT_SECONDARY, tooltip)
                 };
                 ui.add(
                     egui::Label::new(

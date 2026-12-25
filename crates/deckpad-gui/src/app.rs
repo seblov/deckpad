@@ -5,18 +5,24 @@ mod ui;
 use crate::ipc_client::IpcClient;
 use crate::theme;
 use deckpad_audio::AudioBackend;
-use deckpad_core::config::{AppConfig, default_config_path};
+use deckpad_core::config::{AppConfig, RuntimeMode, default_config_path};
 use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
 use deckpad_core::ipc::{
     DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, PhysicalDeckInfo,
 };
 use deckpad_core::sound::{PlaybackMode, RoutingTarget, SoundEdit, SoundId};
 use deckpad_core::spl::{Category as SplCategory, CategoryType, Hotkey, Sound, SoundList};
+use deckpad_core::updater::{
+    ApplyOutcome, InstallKind, ReleaseInfo, UpdateCheckResult, check_for_updates,
+    download_and_apply_update,
+};
 use deckpad_streamdeck::{ActionExecutor, ConnectedDeck, DeckEvent, DeckInput, DeckManager};
 use eframe::egui::{self, Color32};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -203,6 +209,29 @@ struct DecodedClip {
     peak_amplitude: f32,
 }
 
+/// Current state of the GitHub Releases update workflow in the GUI.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+        release_url: String,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+    },
+    Applied(ApplyOutcome),
+    Error(String),
+}
+
+enum UpdateTaskResult {
+    Check(Result<UpdateCheckResult, String>),
+    Apply(Result<ApplyOutcome, String>),
+}
+
 /// Complete state and UI for the DeckPad desktop client.
 pub struct DeckPadApp {
     pub list: SoundList,
@@ -253,29 +282,62 @@ pub struct DeckPadApp {
     pub deck_brightness: u8,
     pub physical_keys: HashMap<String, BTreeMap<usize, PhysicalKeyBinding>>,
     settings_loaded: bool,
+    pub install_kind: InstallKind,
+    pub update_state: UpdateUiState,
+    update_rx: Option<Receiver<UpdateTaskResult>>,
+    managed_daemon: Option<Child>,
+}
+
+impl Drop for DeckPadApp {
+    fn drop(&mut self) {
+        if self.config.runtime.mode == RuntimeMode::AppManaged
+            && let Some(mut child) = self.managed_daemon.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn resolve_daemon_binary() -> PathBuf {
+    let binary_name = if cfg!(windows) {
+        "deckpad-daemon.exe"
+    } else {
+        "deckpad-daemon"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(binary_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(binary_name)
 }
 
 impl DeckPadApp {
-    /// Construct the live app: applies theme, loads the demo fixture, and tries the daemon once.
+    /// Construct the live app: applies theme, loads the demo fixture, and connects to or
+    /// launches the DeckPad engine according to the configured [`RuntimeMode`].
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
         let mut app = Self::new_headless();
         let _ = app.load_demo_fixture();
-        app.reconnect_daemon();
+        app.load_local_config();
+        if !app.reconnect_daemon() && app.config.runtime.mode == RuntimeMode::AppManaged {
+            app.start_engine();
+        }
         if !app.ipc.is_connected() {
-            app.load_local_config();
             app.refresh_audio_devices();
+            app.notice.clear();
         }
         app.editor_open = false;
         app
     }
 
-    /// Construct an empty standalone app with a default virtual deck (no IPC attempt).
+    /// Construct an empty app with a default virtual deck (no IPC attempt or process spawn).
     pub fn new_headless() -> Self {
-        let mut app = Self::with_ipc(IpcClient::with_default_endpoint());
-        app.notice =
-            "Standalone mode — start deckpad-daemon and press Reconnect to route audio.".into();
-        app
+        Self::with_ipc(IpcClient::with_default_endpoint())
     }
 
     fn with_ipc(ipc: IpcClient) -> Self {
@@ -340,6 +402,181 @@ impl DeckPadApp {
             deck_brightness: 100,
             physical_keys: HashMap::new(),
             settings_loaded: false,
+            install_kind: InstallKind::detect(),
+            update_state: UpdateUiState::Idle,
+            update_rx: None,
+            managed_daemon: None,
+        }
+    }
+
+    /// Start the DeckPad audio/hardware engine (`deckpad-daemon`) and connect to it.
+    ///
+    /// In [`RuntimeMode::AppManaged`], the GUI owns the spawned process and stops it on exit.
+    /// In [`RuntimeMode::HeadlessService`], the spawned process is detached so it keeps running
+    /// in the background after closing the GUI.
+    pub fn start_engine(&mut self) -> bool {
+        if self.reconnect_daemon() {
+            return true;
+        }
+        let daemon_bin = resolve_daemon_binary();
+        let mut cmd = Command::new(&daemon_bin);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                if self.config.runtime.mode == RuntimeMode::AppManaged {
+                    self.managed_daemon = Some(child);
+                } else {
+                    self.managed_daemon = None;
+                }
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(75));
+                    if self.reconnect_daemon() {
+                        self.notice.clear();
+                        return true;
+                    }
+                }
+                self.notice = "Engine started, waiting for IPC connection.".into();
+                false
+            }
+            Err(err) => {
+                self.notice = format!(
+                    "Could not start DeckPad engine ({}): {err}",
+                    daemon_bin.display()
+                );
+                false
+            }
+        }
+    }
+
+    /// Stop the app-managed engine process (if this GUI instance spawned it).
+    pub fn stop_managed_engine(&mut self) {
+        if let Some(mut child) = self.managed_daemon.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.backend_name.clear();
+        self.daemon_active_sounds = 0;
+        self.last_status_poll = None;
+        self.settings_loaded = false;
+    }
+
+    /// Switch between running the engine with the GUI (`AppManaged`) or as a persistent
+    /// headless background service (`HeadlessService`).
+    pub fn set_runtime_mode(&mut self, mode: RuntimeMode) {
+        if self.config.runtime.mode == mode {
+            return;
+        }
+        self.config.runtime.mode = mode;
+        match mode {
+            RuntimeMode::HeadlessService => {
+                // Detach any running managed daemon so it survives closing the GUI.
+                self.managed_daemon = None;
+                self.settings_status =
+                    "Headless mode enabled — DeckPad's engine stays active after closing the GUI."
+                        .into();
+            }
+            RuntimeMode::AppManaged => {
+                self.settings_status =
+                    "App mode enabled — DeckPad manages its engine automatically with the GUI."
+                        .into();
+                if !self.ipc.is_connected() {
+                    self.start_engine();
+                }
+            }
+        }
+        self.notice = self.settings_status.clone();
+    }
+
+    /// Start an asynchronous check against GitHub Releases for a newer version.
+    pub fn check_for_updates_async(&mut self) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.update_state = UpdateUiState::Checking;
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = check_for_updates().map_err(|err| err.to_string());
+            let _ = tx.send(UpdateTaskResult::Check(result));
+        });
+    }
+
+    /// Start downloading and applying the matched asset from `release` on a background thread.
+    pub fn download_and_install_update_async(&mut self, release: ReleaseInfo) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        let install_kind = self.install_kind;
+        self.update_state = UpdateUiState::Downloading {
+            release: release.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result =
+                download_and_apply_update(&release, install_kind).map_err(|err| err.to_string());
+            let _ = tx.send(UpdateTaskResult::Apply(result));
+        });
+    }
+
+    /// Poll any in-flight background update check or download.
+    pub fn poll_updater(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(UpdateTaskResult::Check(Ok(UpdateCheckResult::UpToDate {
+                latest,
+                release_url,
+                ..
+            }))) => {
+                self.update_state = UpdateUiState::UpToDate {
+                    latest: latest.to_string(),
+                    release_url,
+                };
+                self.update_rx = None;
+            }
+            Ok(UpdateTaskResult::Check(Ok(UpdateCheckResult::UpdateAvailable {
+                release, ..
+            }))) => {
+                self.update_state = UpdateUiState::Available(release);
+                self.update_rx = None;
+            }
+            Ok(UpdateTaskResult::Check(Err(err))) => {
+                self.update_state = UpdateUiState::Error(err);
+                self.update_rx = None;
+            }
+            Ok(UpdateTaskResult::Apply(Ok(outcome))) => {
+                self.notice = outcome.message.clone();
+                self.update_state = UpdateUiState::Applied(outcome);
+                self.update_rx = None;
+            }
+            Ok(UpdateTaskResult::Apply(Err(err))) => {
+                self.update_state = UpdateUiState::Error(err);
+                self.update_rx = None;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.update_state =
+                    UpdateUiState::Error("Update worker stopped unexpectedly.".into());
+                self.update_rx = None;
+            }
         }
     }
 
@@ -600,7 +837,7 @@ impl DeckPadApp {
             ok
         } else {
             self.settings_status =
-                "Standalone mode — device selection kept in Settings; press Save Settings and start deckpad-daemon to route audio."
+                "Engine not running — device selection kept in Settings; start the engine to apply routing."
                     .into();
             self.notice = self.settings_status.clone();
             false
@@ -658,7 +895,7 @@ impl DeckPadApp {
     pub fn refresh_physical_decks(&mut self) -> bool {
         if !self.ipc.is_connected() {
             self.notice =
-                "Standalone mode — connect deckpad-daemon to scan USB Stream Decks.".into();
+                "Engine not running — start the DeckPad engine to scan USB Stream Decks.".into();
             return false;
         }
         match self.ipc.refresh_physical_decks() {
@@ -732,7 +969,7 @@ impl DeckPadApp {
         self.last_pressed = Some((key_index, Instant::now()));
         if !self.ipc.is_connected() {
             self.notice =
-                "Standalone mode — connect deckpad-daemon to press hardware keys.".into();
+                "Engine not running — start the DeckPad engine to press hardware keys.".into();
             return;
         }
         if !self.ipc.trigger_deck_key(&deck.id, key_index) {
@@ -751,7 +988,7 @@ impl DeckPadApp {
         };
         if !self.ipc.is_connected() {
             self.notice =
-                "Standalone mode — connect deckpad-daemon to change hardware brightness.".into();
+                "Engine not running — start the DeckPad engine to change hardware brightness.".into();
             return;
         }
         if self.ipc.set_deck_brightness(&deck.id, percent) {
@@ -774,7 +1011,7 @@ impl DeckPadApp {
         };
         if !self.ipc.is_connected() {
             self.notice =
-                "Standalone mode — connect deckpad-daemon to push keys to hardware.".into();
+                "Engine not running — start the DeckPad engine to push keys to hardware.".into();
             return false;
         }
         if self.ipc.push_deck_to_hardware(&deck.id) {
@@ -796,7 +1033,7 @@ impl DeckPadApp {
         };
         if !self.ipc.is_connected() {
             self.notice =
-                "Standalone mode — connect deckpad-daemon to reset the hardware deck.".into();
+                "Engine not running — start the DeckPad engine to reset the hardware deck.".into();
             return false;
         }
         if self.ipc.reset_physical_deck(&deck.id) {
@@ -852,7 +1089,7 @@ impl DeckPadApp {
         let sound_index = self.inspector_sound.map(|idx| idx as u32 + 1);
         if !self.ipc.is_connected() {
             self.notice =
-                "Standalone mode — connect deckpad-daemon to upload keys to hardware.".into();
+                "Engine not running — start the DeckPad engine to upload keys to hardware.".into();
             return false;
         }
         let color_with_hash = format!("#{color_hex}");
@@ -1203,14 +1440,15 @@ impl DeckPadApp {
         self.routing = routing;
     }
 
-    /// Attempt to connect to `deckpad-daemon`; falls back to standalone mode on failure.
+    /// Attempt to connect to `deckpad-daemon`; stays in offline/local mode on failure.
     pub fn reconnect_daemon(&mut self) -> bool {
         if !self.ipc.reconnect() {
             self.backend_name.clear();
             self.daemon_active_sounds = 0;
             self.last_status_poll = None;
             self.settings_loaded = false;
-            self.notice = "Standalone mode — start deckpad-daemon and press Reconnect".into();
+            self.notice =
+                "Engine not running — click Start Engine to enable audio & hardware.".into();
             return false;
         }
         let status = self.ipc.get_status();
@@ -1219,7 +1457,7 @@ impl DeckPadApp {
             self.last_status_poll = Some(Instant::now());
         }
         if self.ipc.is_connected() {
-            self.notice = format!("Connected to daemon at {}", self.ipc.endpoint());
+            self.notice.clear();
             self.on_daemon_connected();
             if let Some(status) = &status {
                 // Keep live transport state authoritative over the saved config file.
@@ -1231,7 +1469,7 @@ impl DeckPadApp {
             self.daemon_active_sounds = 0;
             self.last_status_poll = None;
             self.settings_loaded = false;
-            self.notice = "Standalone mode (daemon closed the connection)".into();
+            self.notice = "Engine disconnected.".into();
             false
         }
     }
@@ -1284,7 +1522,7 @@ impl DeckPadApp {
                 self.backend_name.clear();
                 self.daemon_active_sounds = 0;
                 self.settings_loaded = false;
-                self.notice = "Standalone mode — daemon connection lost".into();
+                self.notice = "Engine connection lost — click Start Engine to reconnect.".into();
             }
             return false;
         };
@@ -2643,7 +2881,7 @@ mod tests {
         assert!(!app.ipc.is_connected());
         assert!(!app.reconnect_daemon());
         assert!(!app.ipc.is_connected());
-        assert!(app.notice.contains("Standalone"));
+        assert!(app.notice.contains("Engine not running"));
 
         app.import_spl_bytes(FULL_FEATURED).unwrap();
         app.reset_deck_profile();
@@ -2732,8 +2970,8 @@ mod tests {
         app.config.audio.input_device = Some("mic-1".into());
         app.config.audio.output_device = Some("spk-1".into());
         assert!(!app.apply_audio_devices());
-        assert!(app.settings_status.contains("Standalone"));
-        assert!(app.notice.contains("Standalone"));
+        assert!(app.settings_status.contains("Engine not running"));
+        assert!(app.notice.contains("Engine not running"));
     }
 
     #[test]
@@ -2834,11 +3072,11 @@ mod tests {
 
         app.press_selected_deck_key(5);
         assert_eq!(app.selected_key_index(), Some(5));
-        assert!(app.notice.contains("Standalone"), "{}", app.notice);
+        assert!(app.notice.contains("Engine not running"), "{}", app.notice);
 
         app.inspector_sound = Some(0);
         assert!(!app.save_and_upload_selected_key());
-        assert!(app.notice.contains("Standalone"), "{}", app.notice);
+        assert!(app.notice.contains("Engine not running"), "{}", app.notice);
         assert!(app.physical_key_binding(5).is_none());
 
         app.apply_physical_decks(Vec::new(), false);
