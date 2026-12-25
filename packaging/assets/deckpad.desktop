@@ -6,6 +6,6 @@ Comment=Cross-platform Rust soundboard and Elgato Stream Deck controller
 Exec=deckpad-gui
 Icon=deckpad
 Terminal=false
-Categories=AudioVideo;Audio;Utility;
+Categories=AudioVideo;Audio;
 StartupNotify=true
 StartupWMClass=deckpad-gui
