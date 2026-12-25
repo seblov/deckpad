@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>deckpad.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>DeckPad</name>
+  <summary>Cross-platform Rust soundboard and Elgato Stream Deck controller</summary>
+  <description>
+    <p>
+      DeckPad is a cross-platform Rust soundboard and native Elgato Stream Deck
+      controller with Soundpad .spl soundlist compatibility, Elgato .sdProfile
+      import/export, and an optional headless background daemon.
+    </p>
+  </description>
+  <launchable type="desktop-id">deckpad.desktop</launchable>
+  <url type="homepage">https://github.com/seblov/deckpad</url>
+  <content_rating type="oars-1.1" />
+</component>

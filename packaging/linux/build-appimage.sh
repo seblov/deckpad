@@ -16,7 +16,9 @@ mkdir -p \
   "$OUT_DIR" \
   "$APPDIR/usr/bin" \
   "$APPDIR/usr/share/applications" \
-  "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+  "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+  "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+  "$APPDIR/usr/share/metainfo"
 
 for bin in deckpad-gui deckpad-daemon deckpad-cli; do
   install -m 0755 "$BIN_DIR/$bin" "$APPDIR/usr/bin/$bin"
@@ -27,8 +29,11 @@ done
 
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.desktop" "$APPDIR/deckpad.desktop"
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.desktop" "$APPDIR/usr/share/applications/deckpad.desktop"
-install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.svg" "$APPDIR/deckpad.svg"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.png" "$APPDIR/deckpad.png"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.png" "$APPDIR/.DirIcon"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/deckpad.png"
 install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/deckpad.svg"
+install -m 0644 "$ROOT_DIR/packaging/assets/deckpad.appdata.xml" "$APPDIR/usr/share/metainfo/deckpad.appdata.xml"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash
