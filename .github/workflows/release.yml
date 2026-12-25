@@ -76,9 +76,10 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ needs.prepare.outputs.version }}"
-          $content = Get-Content -Raw Cargo.toml
+          $path = (Resolve-Path Cargo.toml).Path
+          $content = [System.IO.File]::ReadAllText($path)
           $updated = ([regex]'(?m)^version = ".*"').Replace($content, "version = `"$v`"", 1)
-          Set-Content -NoNewline Cargo.toml $updated
+          [System.IO.File]::WriteAllText($path, $updated)
       - name: Build Windows release binaries
         shell: pwsh
         run: |
