@@ -1,0 +1,2996 @@
+//! Application state and `egui` workspace for the DeckPad desktop client.
+
+mod ui;
+
+use crate::ipc_client::IpcClient;
+use crate::theme;
+use deckpad_audio::AudioBackend;
+use deckpad_core::config::{AppConfig, default_config_path};
+use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
+use deckpad_core::ipc::{
+    DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, PhysicalDeckInfo,
+};
+use deckpad_core::sound::{PlaybackMode, RoutingTarget, SoundEdit, SoundId};
+use deckpad_core::spl::{Category as SplCategory, CategoryType, Hotkey, Sound, SoundList};
+use deckpad_streamdeck::{ActionExecutor, ConnectedDeck, DeckEvent, DeckInput, DeckManager};
+use eframe::egui::{self, Color32};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub const APP_TITLE: &str = "DeckPad";
+/// Identifier of the in-app virtual deck inside [`DeckManager`].
+pub const VIRTUAL_DECK_ID: &str = "virtual-deck";
+pub const MIN_MASTER_DB: f32 = -30.0;
+pub const MAX_MASTER_DB: f32 = 6.0;
+/// How long a pressed virtual key stays highlighted.
+pub const KEY_FLASH: Duration = Duration::from_millis(350);
+/// Number of bars in the procedural waveform preview.
+pub const WAVEFORM_BARS: usize = 128;
+/// How often the GUI polls `deckpad-daemon` for status updates while connected.
+pub const DAEMON_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// Valid normalization target range in Soundpad dB (59..=109 maps to -53..=-3 LUFS).
+pub const NORMALIZE_SOUNDPAD_OFFSET: f32 = 112.0;
+pub const NORMALIZE_MIN_LUFS: f32 = -53.0;
+pub const NORMALIZE_MAX_LUFS: f32 = -3.0;
+
+const SOUND_COLOR_PALETTE: [&str; 6] = ["2F7D6B", "2E6E9E", "7A5AA6", "A86A2C", "3E8551", "9A5267"];
+const KEY_COLOR_PRESETS: [&str; 8] = [
+    "B4433F", "C77A2E", "C9A83B", "3E8E5A", "2A8A92", "3D6FB8", "6E4FA8", "465266",
+];
+
+/// Built-in fallback demo soundlist used when `tests/fixtures/full-featured.spl` is unavailable.
+const BUILTIN_DEMO_SPL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Soundlist>
+  <Sound hash="demo-1" url="demo/airhorn.wav" artist="DeckPad" title="Airhorn" duration="0:02" addedOn="2026-01-01" color="E07A2F" customTag="intro"/>
+  <Sound hash="demo-2" url="demo/ding.wav" artist="DeckPad" title="Ding" duration="0:01" addedOn="2026-01-01" color="3BA776"/>
+  <Sound hash="demo-3" url="demo/drumroll.wav" artist="DeckPad" title="Drumroll" duration="0:04" addedOn="2026-01-01" color="4C7FD6"/>
+  <Categories>
+    <Category name="Demo" icon="stock_icon_cat_dir" color="2F6F8F">
+      <Sound id="0"/>
+      <Sound id="1"/>
+      <Sound id="2"/>
+    </Category>
+  </Categories>
+  <Hotbar/>
+</Soundlist>
+"#;
+
+/// Top-level views; only the active tab is rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewTab {
+    #[default]
+    Soundboard,
+    StreamDeck,
+    Settings,
+}
+
+impl ViewTab {
+    pub const ALL: [Self; 3] = [Self::Soundboard, Self::StreamDeck, Self::Settings];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soundboard => "Soundboard",
+            Self::StreamDeck => "Stream Deck",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// Display unit for the normalization target setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NormalizeUnit {
+    #[default]
+    SoundpadDb,
+    Lufs,
+}
+
+impl NormalizeUnit {
+    pub const ALL: [Self; 2] = [Self::SoundpadDb, Self::Lufs];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoundpadDb => "Soundpad dB",
+            Self::Lufs => "LUFS",
+        }
+    }
+}
+
+/// Local copy of a physical deck key binding saved from the Key Inspector.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PhysicalKeyBinding {
+    pub label: String,
+    pub color_hex: String,
+    pub sound_index: Option<usize>,
+}
+
+/// Stream Deck hardware models selectable for the virtual grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeckModel {
+    Mini,
+    #[default]
+    Mk2,
+    Xl,
+    Plus,
+    Neo,
+}
+
+impl DeckModel {
+    pub const ALL: [Self; 5] = [Self::Mini, Self::Mk2, Self::Xl, Self::Plus, Self::Neo];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mini => "Mini 3×2",
+            Self::Mk2 => "MK.2 5×3",
+            Self::Xl => "XL 8×4",
+            Self::Plus => "Plus 4×2",
+            Self::Neo => "Neo 4×2",
+        }
+    }
+
+    pub fn device_kind(self) -> DeckDeviceKind {
+        match self {
+            Self::Mini => DeckDeviceKind::ElgatoMini,
+            Self::Mk2 => DeckDeviceKind::ElgatoMk2,
+            Self::Xl => DeckDeviceKind::ElgatoXl,
+            Self::Plus => DeckDeviceKind::ElgatoPlus,
+            Self::Neo => DeckDeviceKind::ElgatoNeo,
+        }
+    }
+
+    /// `(rows, cols)` grid dimensions.
+    pub fn grid_size(self) -> (u8, u8) {
+        self.device_kind().grid_size()
+    }
+
+    pub fn key_count(self) -> usize {
+        self.device_kind().key_count()
+    }
+}
+
+pub fn routing_label(target: RoutingTarget) -> &'static str {
+    match target {
+        RoutingTarget::MicAndSpeakers => "Mic + Speakers",
+        RoutingTarget::MicOnly => "Mic Only",
+        RoutingTarget::SpeakersOnly => "Speakers Only",
+    }
+}
+
+pub fn playback_mode_label(mode: PlaybackMode) -> &'static str {
+    match mode {
+        PlaybackMode::StopPrevious => "Stop Previous",
+        PlaybackMode::Overlap => "Overlap",
+        PlaybackMode::Loop => "Loop",
+        PlaybackMode::Queue => "Queue",
+    }
+}
+
+pub fn action_summary(action: &DeckAction) -> String {
+    match action {
+        DeckAction::PlaySound { .. } => "Play Sound".into(),
+        DeckAction::StopAll => "Stop All".into(),
+        DeckAction::TogglePause => "Toggle Pause".into(),
+        DeckAction::ToggleMicMute => "Toggle Mic Mute".into(),
+        DeckAction::SetRouting(target) => format!("Route {}", routing_label(*target)),
+        DeckAction::SelectCategory(_) => "Select Category".into(),
+        DeckAction::AdjustVolume { delta_db } => format!("Volume {delta_db:+.1} dB"),
+        DeckAction::SwitchPage { page_index } => format!("Switch Page {}", page_index + 1),
+        DeckAction::OpenFolder { .. } => "Open Folder".into(),
+        DeckAction::NavigateBack => "Back".into(),
+        DeckAction::SendHotkey { chord } => format!("Hotkey {chord}"),
+        DeckAction::RunCommand { program, .. } => format!("Run {program}"),
+        DeckAction::MediaControl(key) => format!("Media {key:?}"),
+        DeckAction::Obs(_) => "OBS Action".into(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSound {
+    index: usize,
+    started_at: Instant,
+    duration: Duration,
+    looping: bool,
+}
+
+/// Decoded clip metadata and peaks cached per audio path.
+#[derive(Debug, Clone)]
+struct DecodedClip {
+    peaks: Vec<f32>,
+    lufs: f64,
+    duration_ms: u64,
+    peak_amplitude: f32,
+}
+
+/// Complete state and UI for the DeckPad desktop client.
+pub struct DeckPadApp {
+    pub list: SoundList,
+    sound_ids: Vec<SoundId>,
+    pub edits: Vec<SoundEdit>,
+    pub ipc: IpcClient,
+    selected_category: Option<usize>,
+    pub search: String,
+    new_category_name: String,
+    selected_sound: Option<usize>,
+    selected_key: Option<usize>,
+    last_pressed: Option<(usize, Instant)>,
+    pub deck_model: DeckModel,
+    pub deck: DeckManager,
+    pub is_paused: bool,
+    pub mic_muted: bool,
+    pub master_volume_db: f32,
+    pub backend_name: String,
+    pub daemon_active_sounds: usize,
+    last_status_poll: Option<Instant>,
+    clip_cache: RefCell<HashMap<PathBuf, Option<DecodedClip>>>,
+    pub routing: RoutingTarget,
+    pub playback_mode: PlaybackMode,
+    active_sounds: Vec<ActiveSound>,
+    queued: VecDeque<usize>,
+    paused_at: Option<Instant>,
+    meter_l: f32,
+    meter_r: f32,
+    pub editor_open: bool,
+    inspector_label: String,
+    inspector_color: String,
+    inspector_sound: Option<usize>,
+    inspector_synced: Option<(String, usize)>,
+    pub notice: String,
+    pub active_tab: ViewTab,
+    pub config: AppConfig,
+    pub normalize_unit: NormalizeUnit,
+    pub ptt_key_input: String,
+    pub settings_status: String,
+    pub config_path_override: Option<PathBuf>,
+    pub audio_devices: Vec<IpcAudioDevice>,
+    pub audio_devices_error: Option<String>,
+    pub audio_devices_loaded: bool,
+    pub physical_decks: Vec<PhysicalDeckInfo>,
+    pub elgato_software_running: bool,
+    pub physical_decks_loaded: bool,
+    pub selected_physical_deck: Option<String>,
+    pub deck_brightness: u8,
+    pub physical_keys: HashMap<String, BTreeMap<usize, PhysicalKeyBinding>>,
+    settings_loaded: bool,
+}
+
+impl DeckPadApp {
+    /// Construct the live app: applies theme, loads the demo fixture, and tries the daemon once.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let mut app = Self::new_headless();
+        let _ = app.load_demo_fixture();
+        app.reconnect_daemon();
+        if !app.ipc.is_connected() {
+            app.load_local_config();
+            app.refresh_audio_devices();
+        }
+        app.editor_open = false;
+        app
+    }
+
+    /// Construct an empty standalone app with a default virtual deck (no IPC attempt).
+    pub fn new_headless() -> Self {
+        let mut app = Self::with_ipc(IpcClient::with_default_endpoint());
+        app.notice =
+            "Standalone mode — start deckpad-daemon and press Reconnect to route audio.".into();
+        app
+    }
+
+    fn with_ipc(ipc: IpcClient) -> Self {
+        let deck_model = DeckModel::default();
+        let kind = deck_model.device_kind();
+        let mut deck = DeckManager::new();
+        deck.register_deck(
+            ConnectedDeck {
+                id: VIRTUAL_DECK_ID.into(),
+                serial: None,
+                kind,
+                active_page: 0,
+            },
+            default_profile(kind, &[], &[]),
+        );
+        Self {
+            list: SoundList::default(),
+            sound_ids: Vec::new(),
+            edits: Vec::new(),
+            ipc,
+            selected_category: None,
+            search: String::new(),
+            new_category_name: String::new(),
+            selected_sound: None,
+            selected_key: None,
+            last_pressed: None,
+            deck_model,
+            deck,
+            is_paused: false,
+            mic_muted: false,
+            master_volume_db: 0.0,
+            backend_name: String::new(),
+            daemon_active_sounds: 0,
+            last_status_poll: None,
+            clip_cache: RefCell::new(HashMap::new()),
+            routing: RoutingTarget::MicAndSpeakers,
+            playback_mode: PlaybackMode::StopPrevious,
+            active_sounds: Vec::new(),
+            queued: VecDeque::new(),
+            paused_at: None,
+            meter_l: 0.0,
+            meter_r: 0.0,
+            editor_open: false,
+            inspector_label: String::new(),
+            inspector_color: String::new(),
+            inspector_sound: None,
+            inspector_synced: None,
+            notice: String::new(),
+            active_tab: ViewTab::Soundboard,
+            config: AppConfig::default(),
+            normalize_unit: NormalizeUnit::SoundpadDb,
+            ptt_key_input: String::new(),
+            settings_status: String::new(),
+            config_path_override: None,
+            audio_devices: Vec::new(),
+            audio_devices_error: None,
+            audio_devices_loaded: false,
+            physical_decks: Vec::new(),
+            elgato_software_running: false,
+            physical_decks_loaded: false,
+            selected_physical_deck: None,
+            deck_brightness: 100,
+            physical_keys: HashMap::new(),
+            settings_loaded: false,
+        }
+    }
+
+    // ---- Tabs, clip editor & Settings configuration -------------------------------------
+
+    /// Switch between the three top-level views, lazily loading the data each one needs.
+    pub fn select_tab(&mut self, tab: ViewTab) {
+        self.active_tab = tab;
+        match tab {
+            ViewTab::Soundboard => {}
+            ViewTab::StreamDeck => {
+                if self.ipc.is_connected() && !self.physical_decks_loaded {
+                    self.load_physical_decks();
+                }
+            }
+            ViewTab::Settings => {
+                if !self.audio_devices_loaded {
+                    self.refresh_audio_devices();
+                }
+                if self.ipc.is_connected() && !self.settings_loaded {
+                    self.load_config_from_daemon();
+                }
+            }
+        }
+    }
+
+    /// Open the clip editor drawer for one sound (called only from Edit).
+    pub fn open_clip_editor(&mut self, index: usize) {
+        if index < self.list.sounds.len() {
+            self.selected_sound = Some(index);
+            self.editor_open = true;
+        }
+    }
+
+    pub fn close_clip_editor(&mut self) {
+        self.editor_open = false;
+    }
+
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_path_override.clone().or_else(default_config_path)
+    }
+
+    pub fn load_local_config(&mut self) -> bool {
+        self.settings_loaded = true;
+        let Some(path) = self.config_path() else {
+            return false;
+        };
+        match AppConfig::load_or_default(&path) {
+            Ok(config) => {
+                self.apply_config(config);
+                true
+            }
+            Err(err) => {
+                self.notice = format!("Config load failed: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn load_config_from_daemon(&mut self) -> bool {
+        let Some(config) = self.ipc.get_config() else {
+            return false;
+        };
+        self.apply_config(config);
+        self.settings_loaded = true;
+        true
+    }
+
+    fn apply_config(&mut self, config: AppConfig) {
+        self.ptt_key_input = config.hotkeys.ptt_key.clone().unwrap_or_default();
+        self.routing = config.audio.default_routing;
+        self.playback_mode = config.audio.playback_mode;
+        self.master_volume_db = config
+            .audio
+            .master_volume_db
+            .clamp(MIN_MASTER_DB, MAX_MASTER_DB);
+        self.config = config;
+    }
+
+    fn sync_config_drafts(&mut self) {
+        let ptt = self.ptt_key_input.trim().to_string();
+        self.config.hotkeys.ptt_key = (!ptt.is_empty()).then_some(ptt);
+        self.config.audio.master_volume_db = self.master_volume_db;
+    }
+
+    /// Persist all Settings: `UpdateConfig` when connected, else write `config.toml`.
+    pub fn save_settings(&mut self) -> bool {
+        self.sync_config_drafts();
+        self.routing = self.config.audio.default_routing;
+        self.playback_mode = self.config.audio.playback_mode;
+        let ok = if self.ipc.is_connected() {
+            if self.ipc.update_config(&self.config) {
+                self.settings_status = "Settings saved to deckpad-daemon.".into();
+                true
+            } else {
+                self.settings_status = format!(
+                    "Could not save settings: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+                false
+            }
+        } else {
+            match self.config_path() {
+                Some(path) => match self.config.save_to_file(&path) {
+                    Ok(()) => {
+                        self.settings_status = format!("Saved settings to {}", path.display());
+                        true
+                    }
+                    Err(err) => {
+                        self.settings_status = format!("Could not save settings: {err}");
+                        false
+                    }
+                },
+                None => {
+                    self.settings_status = "No config path available on this platform.".into();
+                    false
+                }
+            }
+        };
+        self.notice = self.settings_status.clone();
+        ok
+    }
+
+    pub fn normalize_lufs_value(&self) -> f32 {
+        self.config
+            .audio
+            .auto_normalize_db
+            .unwrap_or(-14.0)
+            .clamp(NORMALIZE_MIN_LUFS, NORMALIZE_MAX_LUFS)
+    }
+
+    pub fn set_normalize_lufs(&mut self, lufs: f32) {
+        self.config.audio.auto_normalize_db =
+            Some(lufs.clamp(NORMALIZE_MIN_LUFS, NORMALIZE_MAX_LUFS));
+    }
+
+    pub fn normalize_soundpad_db_value(&self) -> f32 {
+        self.normalize_lufs_value() + NORMALIZE_SOUNDPAD_OFFSET
+    }
+
+    pub fn set_normalize_soundpad_db(&mut self, db: f32) {
+        self.set_normalize_lufs(db - NORMALIZE_SOUNDPAD_OFFSET);
+    }
+
+    pub fn set_normalize_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.config.audio.auto_normalize_db.is_none() {
+                self.config.audio.auto_normalize_db = Some(-14.0);
+            }
+        } else {
+            self.config.audio.auto_normalize_db = None;
+        }
+    }
+
+    /// Combined LUFS / Soundpad dB readout for the configured normalization target.
+    pub fn normalization_readout(&self) -> Option<String> {
+        let lufs = self.config.audio.auto_normalize_db?;
+        Some(format!(
+            "{:.1} LUFS · {:.1} dB Soundpad",
+            lufs,
+            deckpad_audio::lufs_to_soundpad_db(f64::from(lufs))
+        ))
+    }
+
+    // ---- Audio devices ------------------------------------------------------------------
+
+    pub fn audio_device_source_label(&self) -> &'static str {
+        if self.ipc.is_connected() {
+            "deckpad-daemon"
+        } else if cfg!(windows) {
+            "Windows audio (CPAL)"
+        } else {
+            "local audio (CPAL)"
+        }
+    }
+
+    pub fn audio_devices_summary(&self) -> String {
+        let inputs = self.audio_devices.iter().filter(|d| d.is_input).count();
+        let outputs = self.audio_devices.iter().filter(|d| d.is_output).count();
+        let input_word = if inputs == 1 { "input" } else { "inputs" };
+        let output_word = if outputs == 1 { "output" } else { "outputs" };
+        format!(
+            "{inputs} {input_word}, {outputs} {output_word} from {}",
+            self.audio_device_source_label()
+        )
+    }
+
+    /// Refresh devices from `ListAudioDevices` when connected, or directly via CPAL standalone.
+    pub fn refresh_audio_devices(&mut self) -> bool {
+        self.audio_devices_loaded = true;
+        self.audio_devices_error = None;
+        if self.ipc.is_connected() {
+            match self.ipc.request(&DaemonCommand::ListAudioDevices) {
+                Some(DaemonResponse::AudioDevices(devices)) => {
+                    self.audio_devices = devices;
+                    return true;
+                }
+                Some(DaemonResponse::Error(message)) => {
+                    self.audio_devices.clear();
+                    self.audio_devices_error = Some(message);
+                    return false;
+                }
+                _ => {
+                    self.audio_devices.clear();
+                    self.audio_devices_error = Some(
+                        self.ipc
+                            .last_error()
+                            .unwrap_or("daemon did not return audio devices")
+                            .to_string(),
+                    );
+                    return false;
+                }
+            }
+        }
+        match deckpad_audio::CpalBackend::new().list_devices() {
+            Ok(devices) => {
+                let mut mapped: Vec<IpcAudioDevice> = devices
+                    .into_iter()
+                    .map(|device| IpcAudioDevice {
+                        id: device.id,
+                        name: device.name,
+                        is_input: matches!(
+                            device.kind,
+                            deckpad_audio::DeviceKind::Input
+                                | deckpad_audio::DeviceKind::VirtualMic
+                        ),
+                        is_output: matches!(device.kind, deckpad_audio::DeviceKind::Output),
+                        is_default: false,
+                    })
+                    .collect();
+                mapped.sort_by_key(|device| device.name.to_lowercase());
+                self.audio_devices = mapped;
+                true
+            }
+            Err(err) => {
+                self.audio_devices.clear();
+                self.audio_devices_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Send the selected microphone and speaker devices to the daemon (`SetAudioDevices`).
+    pub fn apply_audio_devices(&mut self) -> bool {
+        let input = self.config.audio.input_device.clone();
+        let output = self.config.audio.output_device.clone();
+        if self.ipc.is_connected() {
+            let ok = self.ipc.set_audio_devices(input, output);
+            if ok {
+                self.settings_status = "Audio devices applied to deckpad-daemon.".into();
+            } else {
+                self.settings_status = format!(
+                    "Could not apply audio devices: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+            }
+            self.notice = self.settings_status.clone();
+            ok
+        } else {
+            self.settings_status =
+                "Standalone mode — device selection kept in Settings; press Save Settings and start deckpad-daemon to route audio."
+                    .into();
+            self.notice = self.settings_status.clone();
+            false
+        }
+    }
+
+    // ---- Physical Stream Decks ----------------------------------------------------------
+
+    pub fn elgato_conflict_message(&self) -> Option<&'static str> {
+        self.elgato_software_running.then_some(
+            "Elgato Stream Deck software is running and competing for the USB display. Close it for direct DeckPad control.",
+        )
+    }
+
+    pub fn apply_physical_decks(&mut self, decks: Vec<PhysicalDeckInfo>, elgato_running: bool) {
+        self.physical_decks_loaded = true;
+        self.elgato_software_running = elgato_running;
+        let valid_ids: HashSet<String> = decks.iter().map(|deck| deck.id.clone()).collect();
+        self.physical_keys.retain(|deck_id, _| valid_ids.contains(deck_id));
+        self.physical_decks = decks;
+        if self
+            .selected_physical_deck
+            .as_ref()
+            .is_some_and(|id| !valid_ids.contains(id))
+        {
+            self.selected_physical_deck = None;
+            self.selected_key = None;
+            self.inspector_synced = None;
+        }
+        if let Some(deck) = self.selected_physical_deck_info() {
+            self.deck_brightness = deck.brightness;
+        }
+    }
+
+    pub fn load_physical_decks(&mut self) -> bool {
+        if !self.ipc.is_connected() {
+            return false;
+        }
+        match self.ipc.list_physical_decks() {
+            Some((decks, elgato_running)) => {
+                self.apply_physical_decks(decks, elgato_running);
+                true
+            }
+            None => {
+                self.notice = format!(
+                    "Could not list physical Stream Decks: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+                false
+            }
+        }
+    }
+
+    /// Scan USB for connected Stream Decks (`RefreshPhysicalDecks`).
+    pub fn refresh_physical_decks(&mut self) -> bool {
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Standalone mode — connect deckpad-daemon to scan USB Stream Decks.".into();
+            return false;
+        }
+        match self.ipc.refresh_physical_decks() {
+            Some((decks, elgato_running)) => {
+                self.apply_physical_decks(decks, elgato_running);
+                self.notice = format!(
+                    "Scanned USB: {} physical Stream Deck(s) found",
+                    self.physical_decks.len()
+                );
+                true
+            }
+            None => {
+                self.notice = format!(
+                    "Could not scan USB Stream Decks: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+                false
+            }
+        }
+    }
+
+    pub fn selected_physical_deck_info(&self) -> Option<&PhysicalDeckInfo> {
+        let deck_id = self.selected_physical_deck.as_deref()?;
+        self.physical_decks.iter().find(|deck| deck.id == deck_id)
+    }
+
+    pub fn select_physical_deck(&mut self, deck_id: Option<&str>) {
+        self.selected_physical_deck = deck_id
+            .map(str::to_string)
+            .filter(|id| self.physical_decks.iter().any(|deck| deck.id == *id));
+        self.selected_key = None;
+        self.inspector_synced = None;
+        self.inspector_sound = None;
+        self.last_pressed = None;
+        self.deck_brightness = self
+            .selected_physical_deck_info()
+            .map(|deck| deck.brightness)
+            .unwrap_or(100);
+    }
+
+    /// Grid dimensions of the selected physical deck, or the virtual deck fallback.
+    pub fn selected_deck_grid(&self) -> (u8, u8) {
+        match self.selected_physical_deck_info() {
+            Some(deck) => (deck.rows, deck.cols),
+            None => self.deck_model.grid_size(),
+        }
+    }
+
+    pub fn selected_deck_key_count(&self) -> usize {
+        let (rows, cols) = self.selected_deck_grid();
+        usize::from(rows) * usize::from(cols)
+    }
+
+    pub fn is_virtual_deck_selected(&self) -> bool {
+        self.selected_physical_deck.is_none()
+    }
+
+    pub fn physical_key_binding(&self, key_index: usize) -> Option<&PhysicalKeyBinding> {
+        let deck_id = self.selected_physical_deck.as_deref()?;
+        self.physical_keys.get(deck_id)?.get(&key_index)
+    }
+
+    /// Press a key on the selected deck: local action for virtual, daemon trigger for hardware.
+    pub fn press_selected_deck_key(&mut self, key_index: usize) {
+        let Some(deck) = self.selected_physical_deck_info().cloned() else {
+            self.press_deck_key(key_index);
+            return;
+        };
+        self.selected_key = Some(key_index);
+        self.inspector_synced = None;
+        self.last_pressed = Some((key_index, Instant::now()));
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Standalone mode — connect deckpad-daemon to press hardware keys.".into();
+            return;
+        }
+        if !self.ipc.trigger_deck_key(&deck.id, key_index) {
+            self.notice = format!(
+                "Deck key trigger failed: {}",
+                self.ipc.last_error().unwrap_or("daemon error")
+            );
+        }
+    }
+
+    pub fn set_deck_brightness(&mut self, percent: u8) {
+        let percent = percent.min(100);
+        self.deck_brightness = percent;
+        let Some(deck) = self.selected_physical_deck_info().cloned() else {
+            return;
+        };
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Standalone mode — connect deckpad-daemon to change hardware brightness.".into();
+            return;
+        }
+        if self.ipc.set_deck_brightness(&deck.id, percent) {
+            if let Some(info) = self.physical_decks.iter_mut().find(|info| info.id == deck.id) {
+                info.brightness = percent;
+            }
+            self.notice = format!("{} brightness set to {percent}%", deck.name);
+        } else {
+            self.notice = format!(
+                "Could not set brightness: {}",
+                self.ipc.last_error().unwrap_or("daemon error")
+            );
+        }
+    }
+
+    pub fn push_selected_deck(&mut self) -> bool {
+        let Some(deck) = self.selected_physical_deck_info().cloned() else {
+            self.notice = "Select a physical Stream Deck first.".into();
+            return false;
+        };
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Standalone mode — connect deckpad-daemon to push keys to hardware.".into();
+            return false;
+        }
+        if self.ipc.push_deck_to_hardware(&deck.id) {
+            self.notice = format!("Pushed all keys to {}", deck.name);
+            true
+        } else {
+            self.notice = format!(
+                "Could not push keys to deck: {}",
+                self.ipc.last_error().unwrap_or("daemon error")
+            );
+            false
+        }
+    }
+
+    pub fn reset_selected_deck(&mut self) -> bool {
+        let Some(deck) = self.selected_physical_deck_info().cloned() else {
+            self.notice = "Select a physical Stream Deck first.".into();
+            return false;
+        };
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Standalone mode — connect deckpad-daemon to reset the hardware deck.".into();
+            return false;
+        }
+        if self.ipc.reset_physical_deck(&deck.id) {
+            self.physical_keys.remove(&deck.id);
+            self.inspector_synced = None;
+            self.notice = format!("Reset {}", deck.name);
+            true
+        } else {
+            self.notice = format!(
+                "Could not reset deck: {}",
+                self.ipc.last_error().unwrap_or("daemon error")
+            );
+            false
+        }
+    }
+
+    /// Save the Key Inspector draft via `BindAndUploadDeckKey` and render the key on the deck.
+    pub fn save_and_upload_selected_key(&mut self) -> bool {
+        let Some(deck) = self.selected_physical_deck_info().cloned() else {
+            self.notice = "Select a physical Stream Deck to upload keys.".into();
+            return false;
+        };
+        let Some(key_index) = self.selected_key else {
+            self.notice = "Select a deck key first.".into();
+            return false;
+        };
+        let key_count = usize::from(deck.rows) * usize::from(deck.cols);
+        if key_index >= key_count {
+            self.notice =
+                format!("Key {} is outside the selected deck grid.", key_index + 1);
+            return false;
+        }
+        let Ok(key_u8) = u8::try_from(key_index) else {
+            self.notice = "Key index is out of range for hardware upload.".into();
+            return false;
+        };
+        let sound = self.inspector_sound.and_then(|idx| self.list.sounds.get(idx));
+        let label = {
+            let trimmed = self.inspector_label.trim();
+            if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else if let Some(sound) = sound {
+                truncate_label(&sound.title, 14)
+            } else {
+                format!("Key {}", key_index + 1)
+            }
+        };
+        let color_hex = normalize_hex(&self.inspector_color)
+            .or_else(|| sound.and_then(|sound| sound.color.map(hex_string)))
+            .unwrap_or_else(|| {
+                default_sound_color_hex(self.inspector_sound.unwrap_or(key_index)).to_string()
+            });
+        let sound_index = self.inspector_sound.map(|idx| idx as u32 + 1);
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Standalone mode — connect deckpad-daemon to upload keys to hardware.".into();
+            return false;
+        }
+        let color_with_hash = format!("#{color_hex}");
+        let ok = self.ipc.bind_and_upload_deck_key(
+            &deck.id,
+            key_u8,
+            &label,
+            &color_with_hash,
+            sound_index,
+        );
+        if ok {
+            self.physical_keys
+                .entry(deck.id.clone())
+                .or_default()
+                .insert(
+                    key_index,
+                    PhysicalKeyBinding {
+                        label: label.clone(),
+                        color_hex: color_hex.clone(),
+                        sound_index: self.inspector_sound,
+                    },
+                );
+            self.notice = format!("Uploaded key {} to {}", key_index + 1, deck.name);
+            true
+        } else {
+            self.notice = format!(
+                "Could not upload key: {}",
+                self.ipc.last_error().unwrap_or("daemon error")
+            );
+            false
+        }
+    }
+
+    fn inspector_scope(&self) -> String {
+        match &self.selected_physical_deck {
+            Some(deck_id) => format!("physical:{deck_id}"),
+            None => format!("virtual:{}", self.current_page_index()),
+        }
+    }
+
+    fn sync_inspector_drafts(&mut self, key_index: usize) {
+        if let Some(deck_id) = self.selected_physical_deck.clone() {
+            let binding = self
+                .physical_keys
+                .get(&deck_id)
+                .and_then(|keys| keys.get(&key_index))
+                .cloned();
+            if let Some(binding) = binding {
+                self.inspector_label = binding.label;
+                self.inspector_color = binding.color_hex;
+                self.inspector_sound = binding.sound_index;
+            } else {
+                self.inspector_label.clear();
+                self.inspector_color.clear();
+                self.inspector_sound = None;
+            }
+        } else if let Some(key) = self.selected_key_for_page(key_index) {
+            self.inspector_label = key.visual.label.clone();
+            self.inspector_color = key.visual.background_hex.clone().unwrap_or_default();
+            self.inspector_sound = match &key.action {
+                DeckAction::PlaySound { sound_id, .. } => {
+                    self.sound_ids.iter().position(|id| id == sound_id)
+                }
+                _ => None,
+            };
+        } else {
+            self.inspector_label.clear();
+            self.inspector_color.clear();
+            self.inspector_sound = None;
+        }
+        self.inspector_synced = Some((self.inspector_scope(), key_index));
+    }
+
+    pub fn is_sound_active(&self, index: usize) -> bool {
+        !self.is_paused
+            && self
+                .active_sounds
+                .iter()
+                .any(|active| active.index == index)
+    }
+
+    pub fn active_sound_title(&self) -> Option<String> {
+        let active = self.active_sounds.last()?;
+        self.list
+            .sounds
+            .get(active.index)
+            .map(|sound| sound.title.clone())
+    }
+
+    // ---- Library / .spl import & export -------------------------------------------------
+
+    /// Parse `.spl` bytes and replace the current library. Leaves prior state untouched on error.
+    pub fn import_spl_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let list = SoundList::parse_spl(bytes).map_err(|err| err.to_string())?;
+        self.list = list;
+        self.sound_ids = (0..self.list.sounds.len())
+            .map(|_| SoundId::new())
+            .collect();
+        self.edits = vec![SoundEdit::default(); self.list.sounds.len()];
+        self.selected_sound = None;
+        self.selected_category = None;
+        self.search.clear();
+        self.active_sounds.clear();
+        self.queued.clear();
+        self.is_paused = false;
+        self.paused_at = None;
+        self.meter_l = 0.0;
+        self.meter_r = 0.0;
+        self.clip_cache.borrow_mut().clear();
+        self.notice = format!("Imported {} sounds", self.list.sounds.len());
+        Ok(())
+    }
+
+    pub fn export_spl_string(&self) -> String {
+        self.list.to_spl()
+    }
+
+    pub fn export_spl_bytes(&self) -> Vec<u8> {
+        self.list.write_spl()
+    }
+
+    /// Load `tests/fixtures/full-featured.spl` if present on disk, else the built-in demo list.
+    pub fn load_demo_fixture(&mut self) -> Result<(), String> {
+        let candidates = [
+            PathBuf::from("tests/fixtures/full-featured.spl"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/full-featured.spl"),
+        ];
+        let from_disk = candidates.iter().find_map(|path| std::fs::read(path).ok());
+        let result = match from_disk {
+            Some(bytes) => self.import_spl_bytes(&bytes),
+            None => self.import_spl_bytes(BUILTIN_DEMO_SPL.as_bytes()),
+        };
+        match result {
+            Ok(()) => {
+                self.reset_deck_profile();
+                self.selected_sound = self.filtered_sound_indices().first().copied();
+                self.notice = format!("Loaded demo fixture ({} sounds)", self.list.sounds.len());
+                Ok(())
+            }
+            Err(err) => {
+                self.notice = format!("Demo fixture failed: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn add_category(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.notice = "Category name cannot be empty".into();
+            return false;
+        }
+        if self
+            .list
+            .categories
+            .iter()
+            .any(|category| category.name.eq_ignore_ascii_case(name))
+        {
+            self.notice = format!("Category '{name}' already exists");
+            return false;
+        }
+        self.list.categories.push(SplCategory {
+            kind: CategoryType::Normal,
+            name: name.to_string(),
+            icon: "stock_icon_cat_dir".into(),
+            ..Default::default()
+        });
+        self.notice = format!("Added category '{name}'");
+        true
+    }
+
+    pub fn add_sound_from_path(&mut self, path: &Path) -> usize {
+        let title = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "Untitled".into());
+        let index = self.list.sounds.len();
+        self.list.sounds.push(Sound {
+            hash: format!("gui-{:06X}", index + 1),
+            url: path.to_string_lossy().into_owned(),
+            title: title.clone(),
+            ..Default::default()
+        });
+        self.sound_ids.push(SoundId::new());
+        self.edits.push(SoundEdit::default());
+        self.selected_sound = Some(index);
+        self.notice = format!("Added sound '{title}'");
+        index
+    }
+
+    pub fn select_category(&mut self, category: Option<usize>) {
+        self.selected_category = category.filter(|&idx| idx < self.list.categories.len());
+    }
+
+    /// Indices into [`Self::list`]`.sounds` matching the active category and search query.
+    pub fn filtered_sound_indices(&self) -> Vec<usize> {
+        let query = self.search.trim().to_lowercase();
+        let category_sounds: Option<&[usize]> = self
+            .selected_category
+            .and_then(|idx| self.list.categories.get(idx))
+            .map(|category| category.sounds.as_slice());
+        self.list
+            .sounds
+            .iter()
+            .enumerate()
+            .filter(|(index, sound)| {
+                let in_category = category_sounds.is_none_or(|ids| ids.contains(index));
+                let in_search = query.is_empty()
+                    || sound.title.to_lowercase().contains(&query)
+                    || sound.artist.to_lowercase().contains(&query)
+                    || sound.custom_tag.to_lowercase().contains(&query)
+                    || sound.url.to_lowercase().contains(&query)
+                    || sound.label().to_lowercase().contains(&query);
+                in_category && in_search
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    // ---- Transport -----------------------------------------------------------------------
+
+    /// Play the selected sound (or the first filtered sound) through the current routing.
+    pub fn play_selected(&mut self) {
+        let target = self
+            .selected_sound
+            .filter(|&index| index < self.list.sounds.len())
+            .or_else(|| self.filtered_sound_indices().first().copied());
+        let Some(index) = target else {
+            self.notice = "No sound selected".into();
+            return;
+        };
+        if self.is_paused {
+            self.toggle_pause();
+        }
+        self.play_sound(index);
+    }
+
+    pub fn play_sound(&mut self, index: usize) {
+        if index >= self.list.sounds.len() {
+            return;
+        }
+        if let Some(&sound_id) = self.sound_ids.get(index) {
+            let routing = self.routing;
+            self.send_ipc(DaemonCommand::PlaySound {
+                sound_id,
+                routing: Some(routing),
+            });
+        }
+        self.start_playback(index);
+    }
+
+    fn start_playback(&mut self, index: usize) {
+        let now = Instant::now();
+        let duration = Duration::from_millis(self.clip_duration_ms(index));
+        match self.playback_mode {
+            PlaybackMode::StopPrevious => {
+                self.active_sounds.clear();
+                self.active_sounds.push(ActiveSound {
+                    index,
+                    started_at: now,
+                    duration,
+                    looping: false,
+                });
+            }
+            PlaybackMode::Overlap => {
+                self.active_sounds.push(ActiveSound {
+                    index,
+                    started_at: now,
+                    duration,
+                    looping: false,
+                });
+            }
+            PlaybackMode::Loop => {
+                self.active_sounds.clear();
+                self.queued.clear();
+                self.active_sounds.push(ActiveSound {
+                    index,
+                    started_at: now,
+                    duration,
+                    looping: true,
+                });
+            }
+            PlaybackMode::Queue => {
+                if self.active_sounds.is_empty() {
+                    self.active_sounds.push(ActiveSound {
+                        index,
+                        started_at: now,
+                        duration,
+                        looping: false,
+                    });
+                } else {
+                    self.queued.push_back(index);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.is_paused = !self.is_paused;
+        let now = Instant::now();
+        if self.is_paused {
+            self.paused_at = Some(now);
+        } else if let Some(paused_at) = self.paused_at.take() {
+            let paused_for = now.saturating_duration_since(paused_at);
+            for active in &mut self.active_sounds {
+                active.started_at += paused_for;
+            }
+        }
+        self.send_ipc(DaemonCommand::TogglePause);
+    }
+
+    pub fn stop_all(&mut self) {
+        self.active_sounds.clear();
+        self.queued.clear();
+        self.is_paused = false;
+        self.paused_at = None;
+        self.send_ipc(DaemonCommand::StopAll);
+    }
+
+    pub fn set_master_volume_db(&mut self, db: f32) {
+        let clamped = db.clamp(MIN_MASTER_DB, MAX_MASTER_DB);
+        if (clamped - self.master_volume_db).abs() < f32::EPSILON {
+            return;
+        }
+        self.master_volume_db = clamped;
+        self.send_ipc(DaemonCommand::SetMasterVolumeDb(clamped));
+    }
+
+    /// Linear percentage equivalent of the dB master gain (`0 dB` = `100%`).
+    pub fn master_volume_percent(&self) -> f32 {
+        10f32.powf(self.master_volume_db / 20.0) * 100.0
+    }
+
+    pub fn set_mic_muted(&mut self, muted: bool) {
+        if self.mic_muted == muted {
+            return;
+        }
+        self.mic_muted = muted;
+        self.send_ipc(DaemonCommand::SetMicMuted(muted));
+    }
+
+    pub fn toggle_mic_mute(&mut self) {
+        self.set_mic_muted(!self.mic_muted);
+    }
+
+    pub fn set_routing(&mut self, routing: RoutingTarget) {
+        self.routing = routing;
+    }
+
+    /// Attempt to connect to `deckpad-daemon`; falls back to standalone mode on failure.
+    pub fn reconnect_daemon(&mut self) -> bool {
+        if !self.ipc.reconnect() {
+            self.backend_name.clear();
+            self.daemon_active_sounds = 0;
+            self.last_status_poll = None;
+            self.settings_loaded = false;
+            self.notice = "Standalone mode — start deckpad-daemon and press Reconnect".into();
+            return false;
+        }
+        let status = self.ipc.get_status();
+        if let Some(status) = &status {
+            self.apply_daemon_status(status);
+            self.last_status_poll = Some(Instant::now());
+        }
+        if self.ipc.is_connected() {
+            self.notice = format!("Connected to daemon at {}", self.ipc.endpoint());
+            self.on_daemon_connected();
+            if let Some(status) = &status {
+                // Keep live transport state authoritative over the saved config file.
+                self.apply_daemon_status(status);
+            }
+            self.ipc.is_connected()
+        } else {
+            self.backend_name.clear();
+            self.daemon_active_sounds = 0;
+            self.last_status_poll = None;
+            self.settings_loaded = false;
+            self.notice = "Standalone mode (daemon closed the connection)".into();
+            false
+        }
+    }
+
+    fn on_daemon_connected(&mut self) {
+        self.settings_loaded = false;
+        if self.load_config_from_daemon() {
+            self.settings_loaded = true;
+        }
+        self.refresh_audio_devices();
+        if self.active_tab == ViewTab::StreamDeck {
+            self.refresh_physical_decks();
+        }
+    }
+
+    /// Apply one daemon status snapshot to the local transport and top-bar state.
+    pub fn apply_daemon_status(&mut self, status: &DaemonStatus) {
+        self.backend_name = status.backend_name.clone();
+        self.daemon_active_sounds = status.active_sounds;
+        if status.is_paused && !self.is_paused {
+            self.is_paused = true;
+            self.paused_at = Some(Instant::now());
+        } else if !status.is_paused && self.is_paused {
+            self.is_paused = false;
+            if let Some(paused_at) = self.paused_at.take() {
+                let paused_for = Instant::now().saturating_duration_since(paused_at);
+                for active in &mut self.active_sounds {
+                    active.started_at += paused_for;
+                }
+            }
+        }
+        self.mic_muted = status.mic_muted;
+        self.master_volume_db = status.master_volume_db.clamp(MIN_MASTER_DB, MAX_MASTER_DB);
+    }
+
+    /// Poll daemon status at most once per [`DAEMON_STATUS_POLL_INTERVAL`] while connected.
+    pub fn poll_daemon_status(&mut self, now: Instant) -> bool {
+        if !self.ipc.is_connected() {
+            return false;
+        }
+        if self
+            .last_status_poll
+            .is_some_and(|last| now.saturating_duration_since(last) < DAEMON_STATUS_POLL_INTERVAL)
+        {
+            return false;
+        }
+        self.last_status_poll = Some(now);
+        let Some(status) = self.ipc.get_status() else {
+            if !self.ipc.is_connected() {
+                self.backend_name.clear();
+                self.daemon_active_sounds = 0;
+                self.settings_loaded = false;
+                self.notice = "Standalone mode — daemon connection lost".into();
+            }
+            return false;
+        };
+        self.apply_daemon_status(&status);
+        true
+    }
+
+    fn send_ipc(&mut self, command: DaemonCommand) -> Option<DaemonResponse> {
+        let response = self.ipc.request(&command)?;
+        if let DaemonResponse::Error(message) = &response {
+            self.notice = format!("Daemon error: {message}");
+        }
+        Some(response)
+    }
+
+    // ---- Playback simulation & meters ----------------------------------------------------
+
+    /// Advance playback state and meter smoothing. Call once per frame with the current time.
+    pub fn tick(&mut self, now: Instant) {
+        self.poll_daemon_status(now);
+        self.advance_playback(now);
+        let (left, right) = self.meter_levels(now);
+        self.meter_l += (left - self.meter_l) * 0.4;
+        self.meter_r += (right - self.meter_r) * 0.4;
+        if let Some((_, pressed_at)) = self.last_pressed
+            && now.saturating_duration_since(pressed_at) >= KEY_FLASH
+        {
+            self.last_pressed = None;
+        }
+    }
+
+    fn advance_playback(&mut self, now: Instant) {
+        if self.is_paused {
+            return;
+        }
+        self.active_sounds.retain(|active| {
+            active.looping || now.saturating_duration_since(active.started_at) < active.duration
+        });
+        while self.active_sounds.is_empty() {
+            let Some(next) = self.queued.pop_front() else {
+                break;
+            };
+            let duration = Duration::from_millis(self.clip_duration_ms(next));
+            self.active_sounds.push(ActiveSound {
+                index: next,
+                started_at: now,
+                duration,
+                looping: false,
+            });
+        }
+    }
+
+    fn has_activity(&self) -> bool {
+        !self.active_sounds.is_empty() || !self.queued.is_empty() || self.last_pressed.is_some()
+    }
+
+    pub fn active_sound_count(&self) -> usize {
+        self.active_sounds.len()
+    }
+
+    pub fn queued_sound_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// Simulated stereo soundboard output levels in `0.0..=1.0` (scaled by master gain).
+    pub fn meter_levels(&self, now: Instant) -> (f32, f32) {
+        if self.is_paused || self.active_sounds.is_empty() {
+            return (0.0, 0.0);
+        }
+        let gain = 10f32.powf(self.master_volume_db / 20.0);
+        let standalone = !self.ipc.is_connected();
+        let mut left: f32 = 0.0;
+        let mut right: f32 = 0.0;
+        for active in &self.active_sounds {
+            let elapsed_ms = now
+                .saturating_duration_since(active.started_at)
+                .as_secs_f32()
+                * 1000.0;
+            let total_ms = active.duration.as_secs_f32() * 1000.0;
+            let position = if active.looping {
+                (elapsed_ms % total_ms.max(1.0)) / total_ms.max(1.0)
+            } else {
+                (elapsed_ms / total_ms.max(1.0)).min(1.0)
+            };
+            if standalone
+                && let Some(clip) = self.decoded_clip_for(active.index)
+                && !clip.peaks.is_empty()
+            {
+                let bin = ((position * clip.peaks.len() as f32) as usize).min(clip.peaks.len() - 1);
+                let level = clip.peaks[bin] * clip.peak_amplitude;
+                left = left.max(level);
+                right = right.max(level);
+                continue;
+            }
+            let envelope = (std::f32::consts::PI * position).sin().abs().max(0.15);
+            let index = active.index as f32;
+            let base = 0.55 + 0.35 * (elapsed_ms * 0.013 + index * 1.7).sin().abs();
+            let r = base * 0.92 * (0.85 + 0.15 * (elapsed_ms * 0.007 + index).cos().abs());
+            left = left.max(base * envelope);
+            right = right.max(r * envelope);
+        }
+        (
+            (left * gain).clamp(0.0, 1.0),
+            (right * gain).clamp(0.0, 1.0),
+        )
+    }
+
+    // ---- Virtual Stream Deck -------------------------------------------------------------
+
+    pub fn current_page_index(&self) -> usize {
+        self.deck.active_page(VIRTUAL_DECK_ID).unwrap_or(0)
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.deck
+            .profile(VIRTUAL_DECK_ID)
+            .map(|profile| profile.pages.len())
+            .unwrap_or(0)
+    }
+
+    pub fn page_names(&self) -> Vec<String> {
+        self.deck
+            .profile(VIRTUAL_DECK_ID)
+            .map(|profile| profile.pages.iter().map(|page| page.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn selected_key_index(&self) -> Option<usize> {
+        self.selected_key
+    }
+
+    fn selected_key_for_page(&self, key_index: usize) -> Option<DeckKey> {
+        self.deck.resolve_key(VIRTUAL_DECK_ID, key_index).cloned()
+    }
+
+    pub fn selected_key_binding(&self) -> Option<(usize, DeckKey)> {
+        let key_index = self.selected_key?;
+        self.selected_key_for_page(key_index)
+            .map(|key| (key_index, key))
+    }
+
+    /// Switch the virtual deck hardware model, keeping bindings that still fit the new grid.
+    pub fn set_deck_model(&mut self, model: DeckModel) {
+        if self.deck_model == model {
+            return;
+        }
+        self.deck_model = model;
+        let kind = model.device_kind();
+        let key_count = kind.key_count();
+        let mut profile = self
+            .deck
+            .profile(VIRTUAL_DECK_ID)
+            .cloned()
+            .unwrap_or_else(|| default_profile(kind, &self.list.sounds, &self.sound_ids));
+        profile.device_kind = kind;
+        for page in &mut profile.pages {
+            page.keys.retain(|&index, _| index < key_count);
+        }
+        if profile.pages.is_empty() {
+            profile.pages.push(DeckPage {
+                id: Uuid::new_v4(),
+                name: "Main".into(),
+                keys: BTreeMap::new(),
+            });
+        }
+        self.deck.register_deck(
+            ConnectedDeck {
+                id: VIRTUAL_DECK_ID.into(),
+                serial: None,
+                kind,
+                active_page: 0,
+            },
+            profile,
+        );
+        self.selected_key = None;
+        self.inspector_synced = None;
+        self.last_pressed = None;
+    }
+
+    /// Reset the virtual deck to the built-in default profile for the active model and library.
+    pub fn reset_deck_profile(&mut self) {
+        let kind = self.deck_model.device_kind();
+        let profile = default_profile(kind, &self.list.sounds, &self.sound_ids);
+        self.deck.register_deck(
+            ConnectedDeck {
+                id: VIRTUAL_DECK_ID.into(),
+                serial: None,
+                kind,
+                active_page: 0,
+            },
+            profile,
+        );
+        self.selected_key = None;
+        self.inspector_synced = None;
+        self.last_pressed = None;
+    }
+
+    pub fn select_deck_page(&mut self, page_index: usize) -> bool {
+        match self.deck.switch_page(VIRTUAL_DECK_ID, page_index) {
+            Ok(()) => {
+                self.selected_key = None;
+                self.inspector_synced = None;
+                self.last_pressed = None;
+                true
+            }
+            Err(err) => {
+                self.notice = err.to_string();
+                false
+            }
+        }
+    }
+
+    /// Press a virtual deck key: selects it for inspection and runs its bound action.
+    pub fn press_deck_key(&mut self, key_index: usize) {
+        self.selected_key = Some(key_index);
+        self.inspector_synced = None;
+        self.last_pressed = Some((key_index, Instant::now()));
+        let events = match ActionExecutor::handle_input(
+            &mut self.deck,
+            VIRTUAL_DECK_ID,
+            DeckInput::KeyPress { key_index },
+        ) {
+            Ok(events) => events,
+            Err(err) => {
+                self.notice = format!("Deck error: {err}");
+                return;
+            }
+        };
+        self.process_deck_events(events);
+    }
+
+    fn process_deck_events(&mut self, events: Vec<DeckEvent>) {
+        for event in events {
+            match event {
+                DeckEvent::KeyPressed { .. }
+                | DeckEvent::KeyReleased { .. }
+                | DeckEvent::DialRotated { .. }
+                | DeckEvent::DialPressed { .. } => {}
+                DeckEvent::PageChanged { page_index, .. } => {
+                    self.selected_key = None;
+                    self.inspector_synced = None;
+                    self.last_pressed = None;
+                    self.notice = format!("Deck page changed to {}", page_index + 1);
+                }
+                DeckEvent::Action { action, .. } => self.execute_action(action),
+            }
+        }
+    }
+
+    /// Execute a resolved deck action against local state and (when connected) the daemon.
+    pub fn execute_action(&mut self, action: DeckAction) {
+        match action {
+            DeckAction::PlaySound { sound_id, routing } => {
+                if let Some(index) = self.sound_ids.iter().position(|id| *id == sound_id) {
+                    if let Some(target) = routing {
+                        self.routing = target;
+                    }
+                    self.play_sound(index);
+                } else {
+                    self.notice = "Key is bound to a sound that is not loaded".into();
+                }
+            }
+            DeckAction::StopAll => self.stop_all(),
+            DeckAction::TogglePause => self.toggle_pause(),
+            DeckAction::ToggleMicMute => self.toggle_mic_mute(),
+            DeckAction::SetRouting(target) => self.set_routing(target),
+            DeckAction::SelectCategory(_) => {
+                self.selected_category = None;
+                self.notice = "Selected All Sounds".into();
+            }
+            DeckAction::AdjustVolume { delta_db } => {
+                self.set_master_volume_db(self.master_volume_db + delta_db);
+            }
+            DeckAction::SwitchPage { .. }
+            | DeckAction::OpenFolder { .. }
+            | DeckAction::NavigateBack => {
+                match ActionExecutor::execute_action(&mut self.deck, VIRTUAL_DECK_ID, &action) {
+                    Ok(events) => self.process_deck_events(events),
+                    Err(err) => self.notice = err.to_string(),
+                }
+            }
+            DeckAction::SendHotkey { chord } => {
+                self.notice = format!("Hotkey action not wired in GUI yet: {chord}");
+            }
+            DeckAction::RunCommand { program, .. } => {
+                self.notice = format!("Shell action not wired in GUI yet: {program}");
+            }
+            DeckAction::MediaControl(_) | DeckAction::Obs(_) => {
+                self.notice = "Action not available in the standalone GUI".into();
+            }
+        }
+    }
+
+    /// Bind a library sound to `key_index` on the active virtual deck page.
+    pub fn bind_sound_to_key(&mut self, key_index: usize, sound_index: Option<usize>) -> bool {
+        let Some(sound_index) = sound_index else {
+            return false;
+        };
+        let (Some(sound), Some(&sound_id)) = (
+            self.list.sounds.get(sound_index),
+            self.sound_ids.get(sound_index),
+        ) else {
+            return false;
+        };
+        let mut key = self
+            .selected_key_for_page(key_index)
+            .unwrap_or_else(|| DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::StopAll,
+            });
+        key.action = DeckAction::PlaySound {
+            sound_id,
+            routing: None,
+        };
+        if key.visual.label.trim().is_empty() {
+            key.visual.label = truncate_label(&sound.title, 14);
+        }
+        if key
+            .visual
+            .background_hex
+            .as_deref()
+            .is_none_or(|hex| hex.trim().is_empty())
+        {
+            key.visual.background_hex = Some(
+                sound
+                    .color
+                    .map(hex_string)
+                    .unwrap_or_else(|| default_sound_color_hex(sound_index).to_string()),
+            );
+        }
+        let page = self.current_page_index();
+        match self
+            .deck
+            .set_key_binding(VIRTUAL_DECK_ID, page, key_index, key)
+        {
+            Ok(()) => {
+                self.selected_key = Some(key_index);
+                self.inspector_synced = None;
+                self.notice = format!("Bound '{}' to key {}", sound.title, key_index + 1);
+                true
+            }
+            Err(err) => {
+                self.notice = err.to_string();
+                false
+            }
+        }
+    }
+
+    pub fn bind_selected_sound_to_key(&mut self, key_index: usize) -> bool {
+        let Some(sound_index) = self.selected_sound else {
+            self.notice = "Select a sound first".into();
+            return false;
+        };
+        self.bind_sound_to_key(key_index, Some(sound_index))
+    }
+
+    fn replace_key(&mut self, key_index: usize, key: DeckKey) -> bool {
+        let page = self.current_page_index();
+        match self
+            .deck
+            .set_key_binding(VIRTUAL_DECK_ID, page, key_index, key)
+        {
+            Ok(()) => true,
+            Err(err) => {
+                self.notice = err.to_string();
+                false
+            }
+        }
+    }
+
+    pub fn set_key_label(&mut self, key_index: usize, label: &str) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        key.visual.label = label.to_string();
+        self.replace_key(key_index, key)
+    }
+
+    pub fn set_key_color(&mut self, key_index: usize, hex: &str) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        key.visual.background_hex = normalize_hex(hex);
+        self.replace_key(key_index, key)
+    }
+
+    pub fn set_key_action(&mut self, key_index: usize, action: DeckAction) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        key.action = action;
+        if key.visual.label.trim().is_empty() {
+            key.visual.label = action_summary(&key.action);
+        }
+        let ok = self.replace_key(key_index, key);
+        if ok {
+            self.inspector_synced = None;
+        }
+        ok
+    }
+
+    pub fn clear_key(&mut self, key_index: usize) -> bool {
+        let page = self.current_page_index();
+        match self
+            .deck
+            .clear_key_binding(VIRTUAL_DECK_ID, page, key_index)
+        {
+            Ok(()) => {
+                self.inspector_synced = None;
+                true
+            }
+            Err(err) => {
+                self.notice = err.to_string();
+                false
+            }
+        }
+    }
+
+    fn key_is_flashing(&self, key_index: usize, now: Instant) -> bool {
+        self.last_pressed.is_some_and(|(index, pressed_at)| {
+            index == key_index && now.saturating_duration_since(pressed_at) < KEY_FLASH
+        })
+    }
+
+    fn key_is_playing(&self, key: &DeckKey, now: Instant) -> bool {
+        let DeckAction::PlaySound { sound_id, .. } = &key.action else {
+            return false;
+        };
+        self.active_sounds.iter().any(|active| {
+            self.sound_ids.get(active.index) == Some(sound_id)
+                && (active.looping
+                    || now.saturating_duration_since(active.started_at) < active.duration)
+        })
+    }
+
+    fn playback_progress(&self, key: &DeckKey, now: Instant) -> f32 {
+        let DeckAction::PlaySound { sound_id, .. } = &key.action else {
+            return 0.0;
+        };
+        self.active_sounds
+            .iter()
+            .find(|active| self.sound_ids.get(active.index) == Some(sound_id))
+            .map(|active| {
+                let total = active.duration.as_secs_f32().max(0.001);
+                let elapsed = now
+                    .saturating_duration_since(active.started_at)
+                    .as_secs_f32();
+                if active.looping {
+                    (elapsed % total) / total
+                } else {
+                    (elapsed / total).clamp(0.0, 1.0)
+                }
+            })
+            .unwrap_or(0.0)
+    }
+
+    // ---- Waveform editor helpers ---------------------------------------------------------
+
+    fn sound_file_path(sound: &Sound) -> Option<PathBuf> {
+        let url = sound.url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(url))
+    }
+
+    /// Decode (or reuse cached) peaks, LUFS, and duration for a sound whose file exists on disk.
+    fn decoded_clip(&self, sound: &Sound) -> Option<DecodedClip> {
+        let path = Self::sound_file_path(sound)?;
+        let cached = self.clip_cache.borrow().get(&path).cloned();
+        if let Some(cached) = cached {
+            return cached;
+        }
+        if !path.is_file() {
+            return None;
+        }
+        let decoded = deckpad_audio::decode_file(&path, 48_000, 2)
+            .ok()
+            .map(|decoded| {
+                let peaks = deckpad_audio::extract_waveform_peaks(
+                    &decoded.samples,
+                    decoded.channels,
+                    WAVEFORM_BARS,
+                );
+                let peak_amplitude = decoded
+                    .samples
+                    .iter()
+                    .filter(|sample| sample.is_finite())
+                    .fold(0.0f32, |max, &sample| max.max(sample.abs()))
+                    .clamp(0.0, 1.0);
+                DecodedClip {
+                    peaks,
+                    lufs: decoded.lufs,
+                    duration_ms: decoded.duration_ms,
+                    peak_amplitude,
+                }
+            });
+        self.clip_cache.borrow_mut().insert(path, decoded.clone());
+        decoded
+    }
+
+    fn decoded_clip_for(&self, index: usize) -> Option<DecodedClip> {
+        self.decoded_clip(self.list.sounds.get(index)?)
+    }
+
+    fn clip_duration_ms(&self, index: usize) -> u64 {
+        if let Some(clip) = self.decoded_clip_for(index) {
+            return clip.duration_ms.max(1);
+        }
+        self.list
+            .sounds
+            .get(index)
+            .map(|sound| sound.duration_secs.max(1).saturating_mul(1000))
+            .unwrap_or(1000)
+    }
+
+    pub fn selected_duration_ms(&self) -> u64 {
+        self.selected_sound
+            .map(|index| self.clip_duration_ms(index))
+            .unwrap_or(0)
+    }
+
+    /// Measured `(LUFS, Soundpad dB)` for the selected sound when its file decoded successfully.
+    pub fn selected_loudness(&self) -> Option<(f64, f64)> {
+        let index = self.selected_sound?;
+        let clip = self.decoded_clip_for(index)?;
+        Some((clip.lufs, deckpad_audio::lufs_to_soundpad_db(clip.lufs)))
+    }
+
+    /// Deterministic procedural waveform peaks in `0.04..=1.0` for a sound.
+    pub fn waveform_peaks(index: usize, sound: &Sound, bars: usize) -> Vec<f32> {
+        if bars == 0 {
+            return Vec::new();
+        }
+        let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in sound
+            .hash
+            .bytes()
+            .chain(sound.title.bytes())
+            .chain(std::iter::once(index as u8))
+        {
+            state ^= u64::from(byte);
+            state = state.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32
+        };
+        (0..bars)
+            .map(|bar| {
+                let t = (bar as f32 + 0.5) / bars as f32;
+                let envelope = (std::f32::consts::PI * t).sin().powf(0.55);
+                let grain = 0.3 + 0.7 * next();
+                (envelope * grain).clamp(0.04, 1.0)
+            })
+            .collect()
+    }
+
+    pub fn selected_waveform_peaks(&self) -> Vec<f32> {
+        self.selected_sound
+            .and_then(|index| {
+                let sound = self.list.sounds.get(index)?;
+                match self.decoded_clip(sound) {
+                    Some(clip) => Some(clip.peaks),
+                    None => Some(Self::waveform_peaks(index, sound, WAVEFORM_BARS)),
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    // ---- UI actions (file pickers) -------------------------------------------------------
+
+    fn pick_import_spl(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Soundpad soundlist", &["spl"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                if let Err(err) = self.import_spl_bytes(&bytes) {
+                    self.notice = format!("Import failed: {err}");
+                }
+            }
+            Err(err) => self.notice = format!("Import failed: {err}"),
+        }
+    }
+
+    fn pick_export_spl(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Soundpad soundlist", &["spl"])
+            .set_file_name("soundlist.spl")
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, self.export_spl_bytes()) {
+            Ok(()) => self.notice = format!("Exported {}", path.display()),
+            Err(err) => self.notice = format!("Export failed: {err}"),
+        }
+    }
+
+    fn pick_add_sounds(&mut self) {
+        let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Audio files", &["wav", "mp3", "flac", "ogg", "opus", "m4a"])
+            .pick_files()
+        else {
+            return;
+        };
+        let added = paths.len();
+        for path in paths {
+            self.add_sound_from_path(&path);
+        }
+        if added > 0 {
+            self.notice = format!("Added {added} sound(s)");
+        }
+    }
+}
+
+impl eframe::App for DeckPadApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.ui_root(ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::colors::PAGE.to_normalized_gamma_f32()
+    }
+}
+
+fn default_profile(kind: DeckDeviceKind, sounds: &[Sound], sound_ids: &[SoundId]) -> DeckProfile {
+    let key_count = kind.key_count();
+    let sounds_page_id = Uuid::new_v4();
+    let mut main_keys = BTreeMap::new();
+    main_keys.insert(0, deck_key("Stop All", "B4433F", DeckAction::StopAll));
+    main_keys.insert(1, deck_key("Pause", "B07A2E", DeckAction::TogglePause));
+    main_keys.insert(2, deck_key("Mic Mute", "6E4FA8", DeckAction::ToggleMicMute));
+    if key_count > 3 {
+        main_keys.insert(
+            3,
+            deck_key(
+                "Mic Only",
+                "3D6FB8",
+                DeckAction::SetRouting(RoutingTarget::MicOnly),
+            ),
+        );
+    }
+    if key_count > 4 {
+        main_keys.insert(
+            4,
+            deck_key(
+                "Vol -3",
+                "2A8A92",
+                DeckAction::AdjustVolume { delta_db: -3.0 },
+            ),
+        );
+    }
+    if key_count > 5 {
+        main_keys.insert(
+            5,
+            deck_key(
+                "Sounds",
+                "465266",
+                DeckAction::OpenFolder {
+                    folder_id: sounds_page_id,
+                },
+            ),
+        );
+    }
+    let max_sounds = sounds.len().min(sound_ids.len());
+    for sound_index in 0..max_sounds {
+        let key_index = 6 + sound_index;
+        if key_index >= key_count {
+            break;
+        }
+        main_keys.insert(
+            key_index,
+            sound_deck_key(sound_index, &sounds[sound_index], sound_ids[sound_index]),
+        );
+    }
+
+    let mut sound_keys = BTreeMap::new();
+    for sound_index in 0..max_sounds {
+        if sound_index >= key_count.saturating_sub(1) {
+            break;
+        }
+        sound_keys.insert(
+            sound_index,
+            sound_deck_key(sound_index, &sounds[sound_index], sound_ids[sound_index]),
+        );
+    }
+    if key_count > 0 {
+        sound_keys.insert(
+            key_count - 1,
+            deck_key("Back", "465266", DeckAction::NavigateBack),
+        );
+    }
+
+    DeckProfile {
+        id: Uuid::new_v4(),
+        name: "Virtual Deck".into(),
+        device_kind: kind,
+        pages: vec![
+            DeckPage {
+                id: Uuid::new_v4(),
+                name: "Main".into(),
+                keys: main_keys,
+            },
+            DeckPage {
+                id: sounds_page_id,
+                name: "Sounds".into(),
+                keys: sound_keys,
+            },
+        ],
+    }
+}
+
+fn deck_key(label: &str, background_hex: &str, action: DeckAction) -> DeckKey {
+    DeckKey {
+        visual: KeyVisual {
+            label: label.to_string(),
+            background_hex: Some(background_hex.to_string()),
+            ..Default::default()
+        },
+        action,
+    }
+}
+
+fn sound_deck_key(sound_index: usize, sound: &Sound, sound_id: SoundId) -> DeckKey {
+    let background_hex = sound
+        .color
+        .map(hex_string)
+        .unwrap_or_else(|| default_sound_color_hex(sound_index).to_string());
+    deck_key(
+        &truncate_label(&sound.title, 14),
+        &background_hex,
+        DeckAction::PlaySound {
+            sound_id,
+            routing: None,
+        },
+    )
+}
+
+fn key_color(key: &DeckKey) -> Color32 {
+    if let Some(color) = key
+        .visual
+        .background_hex
+        .as_deref()
+        .and_then(parse_hex_color)
+    {
+        return color;
+    }
+    match &key.action {
+        DeckAction::PlaySound { .. } => Color32::from_rgb(40, 116, 92),
+        DeckAction::StopAll => Color32::from_rgb(168, 58, 56),
+        DeckAction::TogglePause => Color32::from_rgb(172, 120, 44),
+        DeckAction::ToggleMicMute => Color32::from_rgb(108, 78, 162),
+        DeckAction::SetRouting(_) => Color32::from_rgb(48, 100, 168),
+        DeckAction::AdjustVolume { .. } => Color32::from_rgb(38, 128, 138),
+        DeckAction::SwitchPage { .. }
+        | DeckAction::OpenFolder { .. }
+        | DeckAction::NavigateBack => Color32::from_rgb(66, 76, 94),
+        _ => Color32::from_rgb(76, 84, 98),
+    }
+}
+
+fn lighten(color: Color32, amount: f32) -> Color32 {
+    let blend = |channel: u8| -> u8 {
+        (f32::from(channel) + (255.0 - f32::from(channel)) * amount.clamp(0.0, 1.0)).round() as u8
+    };
+    Color32::from_rgb(blend(color.r()), blend(color.g()), blend(color.b()))
+}
+
+fn parse_hex_color(raw: &str) -> Option<Color32> {
+    let hex = normalize_hex(raw)?;
+    let value = u32::from_str_radix(&hex, 16).ok()?;
+    Some(Color32::from_rgb(
+        ((value >> 16) & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        (value & 0xFF) as u8,
+    ))
+}
+
+fn normalize_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() != 6 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_uppercase())
+}
+
+fn hex_string(value: u32) -> String {
+    format!("{:06X}", value & 0xFF_FFFF)
+}
+
+fn default_sound_color_hex(index: usize) -> &'static str {
+    SOUND_COLOR_PALETTE[index % SOUND_COLOR_PALETTE.len()]
+}
+
+fn format_hotkey(hotkey: &Hotkey) -> String {
+    if hotkey.num_code >= 0 {
+        return format!("Num {}", hotkey.num_code);
+    }
+    if hotkey.key == 0 {
+        return "—".into();
+    }
+    if hotkey.key_modifiers == 0 {
+        format!("Key {}", hotkey.key)
+    } else {
+        format!("Mod{} + {}", hotkey.key_modifiers, hotkey.key)
+    }
+}
+
+fn truncate_label(label: &str, max_chars: usize) -> String {
+    let label = label.trim();
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    let mut out: String = label.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn wrap_label(label: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut tokens: Vec<String> = Vec::new();
+    for word in label.split_whitespace() {
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() <= max_chars {
+            tokens.push(word.to_string());
+        } else {
+            for chunk in chars.chunks(max_chars) {
+                tokens.push(chunk.iter().collect());
+            }
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for token in tokens {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + token.chars().count() <= max_chars => {
+                line.push(' ');
+                line.push_str(&token);
+            }
+            _ => lines.push(token),
+        }
+    }
+    if lines.len() > 2 {
+        lines.truncate(2);
+        if let Some(second) = lines.last_mut() {
+            let mut chars: Vec<char> = second.chars().collect();
+            if chars.len() >= max_chars {
+                chars.pop();
+            }
+            chars.push('…');
+            *second = chars.into_iter().collect();
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL_FEATURED: &[u8] = include_bytes!("../../../tests/fixtures/full-featured.spl");
+
+    fn loaded_app() -> DeckPadApp {
+        let mut app = DeckPadApp::new_headless();
+        app.import_spl_bytes(FULL_FEATURED).expect("fixture parses");
+        app.reset_deck_profile();
+        app.selected_sound = Some(0);
+        app
+    }
+
+    fn missing_endpoint() -> String {
+        #[cfg(windows)]
+        {
+            format!(r"\\.\pipe\deckpad_gui_app_missing_{}", Uuid::new_v4())
+        }
+        #[cfg(unix)]
+        {
+            std::env::temp_dir()
+                .join(format!("deckpad-gui-app-missing-{}.sock", Uuid::new_v4()))
+                .to_string_lossy()
+                .into_owned()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            String::from("unsupported")
+        }
+    }
+
+    #[test]
+    fn imports_full_featured_fixture_and_roundtrips_spl() {
+        let mut app = DeckPadApp::new_headless();
+        app.import_spl_bytes(FULL_FEATURED).unwrap();
+        assert_eq!(app.list.sounds.len(), 3);
+        assert_eq!(
+            app.list
+                .categories
+                .iter()
+                .filter(|category| category.kind == CategoryType::Normal)
+                .count(),
+            2
+        );
+        assert_eq!(app.filtered_sound_indices(), vec![0, 1, 2]);
+        assert_eq!(
+            app.export_spl_string(),
+            include_str!("../../../tests/fixtures/full-featured.spl")
+        );
+        assert_eq!(app.export_spl_bytes(), FULL_FEATURED);
+
+        let err = app.import_spl_bytes(b"<Stats/>").unwrap_err();
+        assert!(err.contains("Soundlist"));
+        assert_eq!(
+            app.list.sounds.len(),
+            3,
+            "failed import must not clobber state"
+        );
+    }
+
+    #[test]
+    fn load_demo_fixture_populates_sounds_and_default_deck() {
+        let mut app = DeckPadApp::new_headless();
+        app.load_demo_fixture().expect("demo fixture loads");
+        assert_eq!(app.list.sounds.len(), 3);
+        assert_eq!(app.selected_sound, Some(0));
+        assert_eq!(app.page_count(), 2);
+        assert_eq!(app.current_page_index(), 0);
+        assert_eq!(app.deck_model, DeckModel::Mk2);
+        assert_eq!(app.deck_model.key_count(), 15);
+        assert!(!app.editor_open, "loading the demo keeps the drawer closed");
+        assert_eq!(app.active_tab, ViewTab::Soundboard);
+        // Key 6 on Main is bound to the first sound.
+        assert!(matches!(
+            app.deck.resolve_key_action(VIRTUAL_DECK_ID, 6),
+            Some(DeckAction::PlaySound { .. })
+        ));
+    }
+
+    #[test]
+    fn search_and_category_filter_sounds() {
+        let mut app = loaded_app();
+        app.search = "beta".into();
+        assert_eq!(app.filtered_sound_indices(), vec![1]);
+
+        app.search = "DECKPAD".into();
+        assert_eq!(
+            app.filtered_sound_indices(),
+            vec![0, 1, 2],
+            "matches artist as well as fixture URL"
+        );
+
+        app.search = "alpha".into();
+        assert_eq!(app.filtered_sound_indices(), vec![0]);
+
+        app.search = "intro".into();
+        assert_eq!(app.filtered_sound_indices(), vec![0], "matches custom tag");
+
+        app.search.clear();
+        let effects = app
+            .list
+            .categories
+            .iter()
+            .position(|category| category.name == "Effects")
+            .expect("Effects category");
+        app.select_category(Some(effects));
+        assert_eq!(app.filtered_sound_indices(), vec![1]);
+
+        app.search = "alpha".into();
+        assert!(app.filtered_sound_indices().is_empty());
+
+        app.search.clear();
+        app.select_category(None);
+        assert_eq!(app.filtered_sound_indices(), vec![0, 1, 2]);
+        app.select_category(Some(999));
+        assert_eq!(
+            app.selected_category, None,
+            "out-of-range category falls back to all"
+        );
+    }
+
+    #[test]
+    fn add_category_and_add_sound_update_library() {
+        let mut app = loaded_app();
+        assert!(app.add_category("  Memes  "));
+        assert!(!app.add_category("Memes"));
+        assert!(!app.add_category("   "));
+        let memes = app
+            .list
+            .categories
+            .iter()
+            .position(|category| category.name == "Memes")
+            .expect("new category");
+        app.select_category(Some(memes));
+        assert!(app.filtered_sound_indices().is_empty());
+
+        let index = app.add_sound_from_path(Path::new(r"C:\clips\airhorn.wav"));
+        assert_eq!(index, 3);
+        assert_eq!(app.list.sounds[index].title, "airhorn");
+        assert_eq!(app.selected_sound, Some(index));
+        assert_eq!(app.sound_ids.len(), 4);
+        assert_eq!(app.edits.len(), 4);
+
+        let reparsed = SoundList::parse_spl(app.export_spl_bytes().as_slice()).unwrap();
+        assert_eq!(reparsed.sounds.len(), 4);
+        assert_eq!(reparsed.sounds[3].title, "airhorn");
+        assert!(
+            reparsed
+                .categories
+                .iter()
+                .any(|category| category.name == "Memes")
+        );
+    }
+
+    #[test]
+    fn virtual_deck_keys_trigger_bound_actions() {
+        let mut app = loaded_app();
+        assert_eq!(app.deck_model.key_count(), 15);
+
+        // Key 6 plays the first sound in the fixture.
+        app.press_deck_key(6);
+        assert_eq!(app.active_sound_count(), 1);
+        assert_eq!(app.last_pressed.map(|(index, _)| index), Some(6));
+        assert_eq!(app.selected_key_index(), Some(6));
+
+        // Key 1 toggles pause on and off.
+        app.press_deck_key(1);
+        assert!(app.is_paused);
+        app.press_deck_key(1);
+        assert!(!app.is_paused);
+
+        // Key 2 toggles mic mute.
+        app.press_deck_key(2);
+        assert!(app.mic_muted);
+
+        // Key 3 switches routing to mic only.
+        app.press_deck_key(3);
+        assert_eq!(app.routing, RoutingTarget::MicOnly);
+
+        // Key 4 lowers master volume by 3 dB.
+        app.press_deck_key(4);
+        assert!((app.master_volume_db + 3.0).abs() < f32::EPSILON);
+
+        // Key 0 stops all playback.
+        app.press_deck_key(0);
+        assert_eq!(app.active_sound_count(), 0);
+
+        // Key 5 opens the Sounds page; the last key navigates back to Main.
+        app.press_deck_key(5);
+        assert_eq!(app.current_page_index(), 1);
+        assert_eq!(app.selected_key_index(), None);
+        app.press_deck_key(app.deck_model.key_count() - 1);
+        assert_eq!(app.current_page_index(), 0);
+
+        // Unbound key press is a no-op that still selects the key.
+        app.press_deck_key(14);
+        assert_eq!(app.selected_key_index(), Some(14));
+        assert_eq!(app.active_sound_count(), 0);
+    }
+
+    #[test]
+    fn transport_and_routing_state_updates() {
+        let mut app = loaded_app();
+        assert_eq!(app.routing, RoutingTarget::MicAndSpeakers);
+        app.set_routing(RoutingTarget::SpeakersOnly);
+        assert_eq!(app.routing, RoutingTarget::SpeakersOnly);
+
+        app.set_master_volume_db(12.0);
+        assert_eq!(app.master_volume_db, MAX_MASTER_DB);
+        app.set_master_volume_db(-99.0);
+        assert_eq!(app.master_volume_db, MIN_MASTER_DB);
+        app.set_master_volume_db(-6.0);
+        assert!((app.master_volume_percent() - 50.118_72).abs() < 0.01);
+        app.set_master_volume_db(0.0);
+        assert!((app.master_volume_percent() - 100.0).abs() < 0.001);
+
+        app.set_mic_muted(true);
+        assert!(app.mic_muted);
+        app.toggle_mic_mute();
+        assert!(!app.mic_muted);
+
+        app.play_selected();
+        assert_eq!(app.active_sound_count(), 1);
+        let now = Instant::now();
+        let (left, right) = app.meter_levels(now + Duration::from_millis(120));
+        assert!(left > 0.0 && right > 0.0);
+        assert!((0.0..=1.0).contains(&left) && (0.0..=1.0).contains(&right));
+
+        app.toggle_pause();
+        assert!(app.is_paused);
+        assert_eq!(app.meter_levels(now), (0.0, 0.0));
+        app.toggle_pause();
+        assert!(!app.is_paused);
+
+        app.stop_all();
+        assert_eq!(app.active_sound_count(), 0);
+        assert_eq!(app.meter_levels(now), (0.0, 0.0));
+        assert!(!app.is_paused);
+    }
+
+    #[test]
+    fn playback_modes_control_polyphony_and_queue() {
+        let mut app = loaded_app();
+
+        app.playback_mode = PlaybackMode::Overlap;
+        app.play_sound(0);
+        app.play_sound(1);
+        assert_eq!(app.active_sound_count(), 2);
+        app.stop_all();
+
+        app.playback_mode = PlaybackMode::StopPrevious;
+        app.play_sound(0);
+        app.play_sound(2);
+        assert_eq!(app.active_sound_count(), 1);
+
+        app.stop_all();
+        app.playback_mode = PlaybackMode::Loop;
+        app.play_sound(1);
+        assert_eq!(app.active_sound_count(), 1);
+        app.tick(Instant::now() + Duration::from_secs(600));
+        assert_eq!(app.active_sound_count(), 1, "looping sound never finishes");
+        app.stop_all();
+
+        app.playback_mode = PlaybackMode::Queue;
+        app.play_sound(0);
+        app.play_sound(1);
+        assert_eq!(app.active_sound_count(), 1);
+        assert_eq!(app.queued_sound_count(), 1);
+        app.tick(Instant::now() + Duration::from_secs(6));
+        assert_eq!(app.active_sound_count(), 1);
+        assert_eq!(app.queued_sound_count(), 0);
+        app.stop_all();
+        assert_eq!(app.active_sound_count(), 0);
+        assert_eq!(app.queued_sound_count(), 0);
+    }
+
+    #[test]
+    fn deck_model_switching_preserves_and_validates_bindings() {
+        let mut app = loaded_app();
+        assert_eq!(app.deck_model.grid_size(), (3, 5));
+        assert_eq!(app.deck_model.key_count(), 15);
+
+        app.set_deck_model(DeckModel::Mini);
+        assert_eq!(app.deck_model.grid_size(), (2, 3));
+        assert_eq!(app.deck_model.key_count(), 6);
+        assert_eq!(app.current_page_index(), 0);
+
+        assert!(app.bind_sound_to_key(5, Some(1)));
+        assert_eq!(app.selected_key_index(), Some(5));
+        assert!(!app.bind_sound_to_key(6, Some(1)), "Mini has only 6 keys");
+        app.press_deck_key(5);
+        assert_eq!(app.active_sound_count(), 1);
+
+        app.set_deck_model(DeckModel::Xl);
+        assert_eq!(app.deck_model.key_count(), 32);
+        assert!(app.selected_key_for_page(5).is_some());
+
+        app.set_deck_model(DeckModel::Plus);
+        assert_eq!(app.deck_model.grid_size(), (2, 4));
+        assert_eq!(app.deck_model.key_count(), 8);
+        app.set_deck_model(DeckModel::Neo);
+        assert_eq!(app.deck_model.grid_size(), (2, 4));
+        assert_eq!(app.deck_model.key_count(), 8);
+    }
+
+    #[test]
+    fn key_inspector_edits_label_color_and_action() {
+        let mut app = loaded_app();
+        app.press_deck_key(0);
+        assert_eq!(app.selected_key_index(), Some(0));
+
+        assert!(app.set_key_label(0, "Halt"));
+        assert!(app.set_key_color(0, "#ff00aa"));
+        let binding = app.selected_key_binding().expect("selected key").1;
+        assert_eq!(binding.visual.label, "Halt");
+        assert_eq!(binding.visual.background_hex.as_deref(), Some("FF00AA"));
+
+        assert!(app.set_key_action(0, DeckAction::ToggleMicMute));
+        assert_eq!(
+            app.selected_key_binding().unwrap().1.action,
+            DeckAction::ToggleMicMute
+        );
+
+        assert!(app.bind_sound_to_key(0, Some(2)));
+        match &app.selected_key_binding().unwrap().1.action {
+            DeckAction::PlaySound { sound_id, .. } => {
+                assert_eq!(*sound_id, app.sound_ids[2]);
+            }
+            other => panic!("expected PlaySound, got {other:?}"),
+        }
+
+        assert!(app.clear_key(0));
+        assert!(app.selected_key_binding().is_none());
+    }
+
+    #[test]
+    fn waveform_peaks_are_deterministic() {
+        let app = loaded_app();
+        let first = DeckPadApp::waveform_peaks(0, &app.list.sounds[0], WAVEFORM_BARS);
+        let again = DeckPadApp::waveform_peaks(0, &app.list.sounds[0], WAVEFORM_BARS);
+        assert_eq!(first, again);
+        assert_eq!(first.len(), WAVEFORM_BARS);
+        assert!(first.iter().all(|peak| (0.04..=1.0).contains(peak)));
+        let other = DeckPadApp::waveform_peaks(1, &app.list.sounds[1], WAVEFORM_BARS);
+        assert_ne!(first, other);
+        assert!(DeckPadApp::waveform_peaks(0, &app.list.sounds[0], 0).is_empty());
+        assert_eq!(app.selected_waveform_peaks().len(), WAVEFORM_BARS);
+    }
+
+    fn temp_wav(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("deckpad-gui-{}-{name}.wav", std::process::id()))
+    }
+
+    fn write_pcm16_wav(path: &Path, samples: &[f32], sample_rate: u32, channels: u16) {
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for &sample in samples {
+            let value = (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn sine_wave(freq_hz: f64, amplitude: f64, sample_rate: u32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|i| {
+                (amplitude
+                    * (2.0 * std::f64::consts::PI * freq_hz * i as f64 / f64::from(sample_rate))
+                        .sin()) as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decodes_real_wav_waveform_lufs_duration_and_caches() {
+        let path = temp_wav("clip");
+        write_pcm16_wav(&path, &sine_wave(1000.0, 0.5, 48_000, 48_000), 48_000, 1);
+
+        let mut app = loaded_app();
+        let index = app.add_sound_from_path(&path);
+        app.selected_sound = Some(index);
+        assert_eq!(app.selected_duration_ms(), 1000);
+
+        let peaks = app.selected_waveform_peaks();
+        assert_eq!(peaks.len(), WAVEFORM_BARS);
+        let procedural = DeckPadApp::waveform_peaks(index, &app.list.sounds[index], WAVEFORM_BARS);
+        assert_ne!(peaks, procedural);
+        assert!(
+            peaks.iter().all(|&peak| peak > 0.9),
+            "steady sine peaks: {peaks:?}"
+        );
+
+        let (lufs, soundpad_db) = app.selected_loudness().expect("real clip loudness");
+        assert!((lufs - (-9.03)).abs() < 0.3, "lufs = {lufs}");
+        assert!((soundpad_db - (lufs + 112.0)).abs() < 1e-9);
+        assert!(
+            (soundpad_db - 102.97).abs() < 0.3,
+            "soundpad_db = {soundpad_db}"
+        );
+        assert_eq!(app.clip_cache.borrow().len(), 1);
+
+        // Cache hit: decoded data stays available after the source file disappears.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.selected_waveform_peaks(), peaks);
+        let (cached_lufs, cached_db) = app.selected_loudness().expect("cached loudness");
+        assert_eq!(cached_lufs, lufs);
+        assert_eq!(cached_db, soundpad_db);
+        assert_eq!(app.selected_duration_ms(), 1000);
+        assert_eq!(app.clip_cache.borrow().len(), 1);
+    }
+
+    #[test]
+    fn standalone_meter_uses_decoded_waveform_amplitude() {
+        let path = temp_wav("meter");
+        let mut samples = vec![0.0f32; 24_000];
+        samples.extend(sine_wave(1000.0, 0.5, 48_000, 24_000));
+        write_pcm16_wav(&path, &samples, 48_000, 1);
+
+        let mut app = loaded_app();
+        let index = app.add_sound_from_path(&path);
+        app.set_master_volume_db(0.0);
+        let before = Instant::now();
+        app.play_sound(index);
+
+        let (left, right) = app.meter_levels(before + Duration::from_millis(100));
+        assert!(
+            left < 0.02 && right < 0.02,
+            "silent intro meter = ({left}, {right})"
+        );
+        let (left, right) = app.meter_levels(before + Duration::from_millis(900));
+        assert!((left - 0.5).abs() < 0.05, "tone meter left = {left}");
+        assert!((right - 0.5).abs() < 0.05, "tone meter right = {right}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn daemon_status_sync_updates_top_bar_state() {
+        let mut app = loaded_app();
+        assert!(
+            !app.poll_daemon_status(Instant::now()),
+            "standalone never polls"
+        );
+
+        let status = DaemonStatus {
+            backend_name: "cpal-wasapi".into(),
+            active_sounds: 3,
+            is_paused: true,
+            mic_muted: true,
+            master_volume_db: -7.5,
+            connected_decks: vec!["virtual-deck".into()],
+        };
+        app.apply_daemon_status(&status);
+        assert_eq!(app.backend_name, "cpal-wasapi");
+        assert_eq!(app.daemon_active_sounds, 3);
+        assert!(app.is_paused);
+        assert!(app.paused_at.is_some());
+        assert!(app.mic_muted);
+        assert!((app.master_volume_db + 7.5).abs() < f32::EPSILON);
+
+        app.apply_daemon_status(&DaemonStatus {
+            backend_name: "stub".into(),
+            active_sounds: 0,
+            is_paused: false,
+            mic_muted: false,
+            master_volume_db: 99.0,
+            connected_decks: vec![],
+        });
+        assert_eq!(app.backend_name, "stub");
+        assert_eq!(app.daemon_active_sounds, 0);
+        assert!(!app.is_paused);
+        assert!(app.paused_at.is_none());
+        assert!(!app.mic_muted);
+        assert_eq!(app.master_volume_db, MAX_MASTER_DB);
+    }
+
+    #[test]
+    fn standalone_fallback_keeps_local_state_working() {
+        let mut app = DeckPadApp::with_ipc(IpcClient::new(missing_endpoint()));
+        assert!(!app.ipc.is_connected());
+        assert!(!app.reconnect_daemon());
+        assert!(!app.ipc.is_connected());
+        assert!(app.notice.contains("Standalone"));
+
+        app.import_spl_bytes(FULL_FEATURED).unwrap();
+        app.reset_deck_profile();
+        app.play_sound(0);
+        assert_eq!(app.active_sound_count(), 1);
+        app.stop_all();
+        assert_eq!(app.active_sound_count(), 0);
+    }
+
+    #[test]
+    fn clip_editor_drawer_is_closed_by_default_and_opens_only_on_edit() {
+        let fresh = DeckPadApp::new_headless();
+        assert!(!fresh.editor_open, "drawer starts closed");
+
+        let mut app = loaded_app();
+        assert!(!app.editor_open, "loading the library keeps the drawer closed");
+        app.play_sound(0);
+        assert!(!app.editor_open, "playing a sound must not open the editor");
+        app.selected_sound = Some(1);
+        assert!(!app.editor_open, "selecting a row must not open the editor");
+
+        app.open_clip_editor(1);
+        assert!(app.editor_open, "Edit opens the drawer");
+        assert_eq!(app.selected_sound, Some(1));
+
+        app.close_clip_editor();
+        assert!(!app.editor_open, "Close hides the drawer");
+
+        app.open_clip_editor(999);
+        assert!(!app.editor_open, "out-of-range edit is ignored");
+    }
+
+    #[test]
+    fn tabs_default_to_soundboard_and_switch_exclusively() {
+        let mut app = DeckPadApp::new_headless();
+        assert_eq!(app.active_tab, ViewTab::Soundboard);
+        app.select_tab(ViewTab::StreamDeck);
+        assert_eq!(app.active_tab, ViewTab::StreamDeck);
+        app.select_tab(ViewTab::Settings);
+        assert_eq!(app.active_tab, ViewTab::Settings);
+        assert!(app.audio_devices_loaded, "Settings lazily loads audio devices");
+        app.select_tab(ViewTab::Soundboard);
+        assert_eq!(app.active_tab, ViewTab::Soundboard);
+    }
+
+    #[test]
+    fn standalone_settings_lists_real_audio_devices_from_cpal() {
+        let mut app = DeckPadApp::new_headless();
+        assert!(!app.ipc.is_connected());
+        let expected = deckpad_audio::CpalBackend::new().list_devices();
+        let refreshed = app.refresh_audio_devices();
+        assert!(app.audio_devices_loaded);
+        match expected {
+            Ok(local_devices) => {
+                assert!(refreshed);
+                assert_eq!(app.audio_devices_error, None);
+                assert_eq!(app.audio_devices.len(), local_devices.len());
+                for local in &local_devices {
+                    let is_input = matches!(
+                        local.kind,
+                        deckpad_audio::DeviceKind::Input | deckpad_audio::DeviceKind::VirtualMic
+                    );
+                    let is_output = matches!(local.kind, deckpad_audio::DeviceKind::Output);
+                    let found = app
+                        .audio_devices
+                        .iter()
+                        .find(|device| device.id == local.id)
+                        .unwrap_or_else(|| panic!("missing CPAL device {}", local.id));
+                    assert_eq!(found.name, local.name);
+                    assert_eq!(found.is_input, is_input);
+                    assert_eq!(found.is_output, is_output);
+                }
+                assert!(app.audio_devices_summary().contains("CPAL"), "{}", app.audio_devices_summary());
+            }
+            Err(err) => {
+                assert!(!refreshed);
+                assert_eq!(app.audio_devices_error.as_deref(), Some(err.to_string().as_str()));
+                assert!(app.audio_devices.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn settings_device_apply_is_truthful_in_standalone() {
+        let mut app = DeckPadApp::new_headless();
+        app.config.audio.input_device = Some("mic-1".into());
+        app.config.audio.output_device = Some("spk-1".into());
+        assert!(!app.apply_audio_devices());
+        assert!(app.settings_status.contains("Standalone"));
+        assert!(app.notice.contains("Standalone"));
+    }
+
+    #[test]
+    fn settings_normalization_target_maps_soundpad_db_and_lufs() {
+        let mut app = DeckPadApp::new_headless();
+        assert_eq!(app.config.audio.auto_normalize_db, Some(-14.0));
+        assert!((app.normalize_soundpad_db_value() - 98.0).abs() < 1e-4);
+        assert!(app.normalization_readout().unwrap().contains("LUFS"));
+        assert!(app.normalization_readout().unwrap().contains("Soundpad"));
+
+        app.set_normalize_soundpad_db(83.0);
+        assert!((app.normalize_lufs_value() - (-29.0)).abs() < 1e-4);
+        assert_eq!(app.config.audio.auto_normalize_db, Some(-29.0));
+
+        app.set_normalize_lufs(-23.0);
+        assert!((app.normalize_soundpad_db_value() - 89.0).abs() < 1e-4);
+
+        app.set_normalize_soundpad_db(999.0);
+        assert_eq!(app.normalize_soundpad_db_value(), 109.0);
+        app.set_normalize_soundpad_db(-999.0);
+        assert_eq!(app.normalize_soundpad_db_value(), 59.0);
+
+        app.set_normalize_enabled(false);
+        assert!(app.config.audio.auto_normalize_db.is_none());
+        assert!(app.normalization_readout().is_none());
+        app.set_normalize_enabled(true);
+        assert_eq!(app.config.audio.auto_normalize_db, Some(-14.0));
+    }
+
+    #[test]
+    fn settings_save_writes_config_file_in_standalone() {
+        let dir = std::env::temp_dir().join(format!("deckpad-gui-config-{}", Uuid::new_v4()));
+        let path = dir.join("config.toml");
+        let mut app = DeckPadApp::new_headless();
+        app.config_path_override = Some(path.clone());
+        app.ptt_key_input = " F13 ".into();
+        app.config.hotkeys.global_hotkeys_enabled = false;
+        app.config.compatibility.soundpad_remote_control_enabled = false;
+        app.config.audio.input_device = Some("mic-1".into());
+        app.config.audio.output_device = Some("spk-1".into());
+        app.set_normalize_soundpad_db(83.0);
+
+        assert!(app.save_settings());
+        assert!(path.is_file());
+        assert!(app.settings_status.contains("Saved settings"));
+
+        let saved = AppConfig::load_from_file(&path).expect("saved config parses");
+        assert_eq!(saved.hotkeys.ptt_key.as_deref(), Some("F13"));
+        assert!(!saved.hotkeys.global_hotkeys_enabled);
+        assert!(!saved.compatibility.soundpad_remote_control_enabled);
+        assert_eq!(saved.audio.input_device.as_deref(), Some("mic-1"));
+        assert_eq!(saved.audio.output_device.as_deref(), Some("spk-1"));
+        assert_eq!(saved.audio.auto_normalize_db, Some(-29.0));
+
+        let mut reloaded = DeckPadApp::new_headless();
+        reloaded.config_path_override = Some(path.clone());
+        assert!(reloaded.load_local_config());
+        assert_eq!(reloaded.ptt_key_input, "F13");
+        assert_eq!(reloaded.config.audio.input_device.as_deref(), Some("mic-1"));
+        assert_eq!(reloaded.config.audio.auto_normalize_db, Some(-29.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_xl_deck() -> PhysicalDeckInfo {
+        PhysicalDeckInfo {
+            id: "deck-xl".into(),
+            name: "Stream Deck XL".into(),
+            kind: DeckDeviceKind::ElgatoXl,
+            serial: Some("XL123".into()),
+            rows: 4,
+            cols: 8,
+            brightness: 65,
+        }
+    }
+
+    #[test]
+    fn physical_decks_state_and_elgato_conflict_banner() {
+        let mut app = loaded_app();
+        assert!(app.is_virtual_deck_selected());
+        assert_eq!(app.selected_deck_grid(), (3, 5));
+        assert!(app.elgato_conflict_message().is_none());
+
+        app.apply_physical_decks(vec![sample_xl_deck()], true);
+        assert_eq!(app.physical_decks.len(), 1);
+        assert!(app.physical_decks_loaded);
+        assert!(app.elgato_software_running);
+        let message = app.elgato_conflict_message().expect("conflict banner message");
+        assert!(message.contains("Elgato Stream Deck software"));
+        assert!(message.contains("competing for the USB display"));
+        assert!(app.is_virtual_deck_selected(), "virtual fallback stays selected");
+
+        app.select_physical_deck(Some("deck-xl"));
+        assert!(!app.is_virtual_deck_selected());
+        assert_eq!(app.selected_deck_grid(), (4, 8));
+        assert_eq!(app.selected_deck_key_count(), 32);
+        assert_eq!(app.deck_brightness, 65);
+
+        app.press_selected_deck_key(5);
+        assert_eq!(app.selected_key_index(), Some(5));
+        assert!(app.notice.contains("Standalone"), "{}", app.notice);
+
+        app.inspector_sound = Some(0);
+        assert!(!app.save_and_upload_selected_key());
+        assert!(app.notice.contains("Standalone"), "{}", app.notice);
+        assert!(app.physical_key_binding(5).is_none());
+
+        app.apply_physical_decks(Vec::new(), false);
+        assert!(app.elgato_conflict_message().is_none());
+        assert!(app.is_virtual_deck_selected(), "missing deck falls back to virtual");
+        assert_eq!(app.selected_deck_grid(), (3, 5));
+    }
+
+    #[test]
+    fn ui_renders_all_three_tabs_and_clip_editor_headlessly() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1360.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        fn render_frame(
+            ctx: &egui::Context,
+            input: &egui::RawInput,
+            app: &mut DeckPadApp,
+        ) -> usize {
+            let mut output = ctx.run_ui(input.clone(), |ui| app.ui_root(ui));
+            let shapes = output.shapes.len();
+            output.textures_delta.clear();
+            shapes
+        }
+
+        // Soundboard tab: playing row, closed drawer, then drawer opened via Edit.
+        let mut app = loaded_app();
+        app.select_tab(ViewTab::Soundboard);
+        app.play_sound(0);
+        assert_eq!(app.active_sound_count(), 1);
+        let closed_shapes = render_frame(&ctx, &input, &mut app);
+        assert!(closed_shapes > 0, "soundboard renders");
+        assert!(!app.editor_open);
+        app.open_clip_editor(0);
+        let open_shapes = render_frame(&ctx, &input, &mut app);
+        assert!(
+            open_shapes > closed_shapes,
+            "clip editor drawer adds shapes: closed {closed_shapes}, open {open_shapes}"
+        );
+
+        // Real WAV waveform inside the drawer.
+        let wav_path = temp_wav("drawer");
+        write_pcm16_wav(
+            &wav_path,
+            &sine_wave(440.0, 0.4, 48_000, 24_000),
+            48_000,
+            1,
+        );
+        let wav_index = app.add_sound_from_path(&wav_path);
+        app.open_clip_editor(wav_index);
+        assert!(app.selected_loudness().is_some());
+        assert!(render_frame(&ctx, &input, &mut app) > 0);
+        let _ = std::fs::remove_file(&wav_path);
+        app.close_clip_editor();
+
+        // Stream Deck tab: virtual fallback and a physical XL deck with conflict banner.
+        app.select_tab(ViewTab::StreamDeck);
+        assert!(render_frame(&ctx, &input, &mut app) > 0);
+        app.apply_physical_decks(vec![sample_xl_deck()], true);
+        app.select_physical_deck(Some("deck-xl"));
+        app.physical_keys.entry("deck-xl".into()).or_default().insert(
+            9,
+            PhysicalKeyBinding {
+                label: "Airhorn".into(),
+                color_hex: "E89B2D".into(),
+                sound_index: Some(0),
+            },
+        );
+        app.selected_key = Some(9);
+        assert!(render_frame(&ctx, &input, &mut app) > 0);
+        let no_banner_shapes = {
+            app.elgato_software_running = false;
+            render_frame(&ctx, &input, &mut app)
+        };
+        app.elgato_software_running = true;
+        let banner_shapes = render_frame(&ctx, &input, &mut app);
+        assert!(
+            banner_shapes > no_banner_shapes,
+            "Elgato conflict banner renders: without {no_banner_shapes}, with {banner_shapes}"
+        );
+
+        // Settings tab with synthetic IPC-like devices and real CPAL refresh.
+        app.select_tab(ViewTab::Settings);
+        app.audio_devices = vec![
+            IpcAudioDevice {
+                id: "mic-1".into(),
+                name: "Microphone (USB Audio)".into(),
+                is_input: true,
+                is_output: false,
+                is_default: true,
+            },
+            IpcAudioDevice {
+                id: "spk-1".into(),
+                name: "Speakers (USB Audio)".into(),
+                is_input: false,
+                is_output: true,
+                is_default: true,
+            },
+        ];
+        app.audio_devices_loaded = true;
+        app.audio_devices_error = None;
+        app.config.audio.input_device = Some("Microphone (USB Audio)".into());
+        app.config.audio.output_device = Some("Speakers (USB Audio)".into());
+        app.settings_status = "Settings saved to deckpad-daemon.".into();
+        assert!(render_frame(&ctx, &input, &mut app) > 0);
+        app.refresh_audio_devices();
+        assert!(render_frame(&ctx, &input, &mut app) > 0);
+
+        // Empty library, empty search result, and every virtual deck model on its tab.
+        let mut empty = DeckPadApp::new_headless();
+        empty.select_tab(ViewTab::Soundboard);
+        assert!(render_frame(&ctx, &input, &mut empty) > 0);
+        empty.import_spl_bytes(FULL_FEATURED).unwrap();
+        empty.search = "no-such-sound".into();
+        assert!(render_frame(&ctx, &input, &mut empty) > 0);
+
+        let mut deck_app = loaded_app();
+        deck_app.select_tab(ViewTab::StreamDeck);
+        for model in DeckModel::ALL {
+            deck_app.set_deck_model(model);
+            deck_app.selected_key = Some(model.key_count() - 1);
+            deck_app.selected_sound = Some(1);
+            assert!(
+                render_frame(&ctx, &input, &mut deck_app) > 0,
+                "{} renders",
+                model.label()
+            );
+        }
+    }
+
+    #[test]
+    fn key_colors_parse_hex_or_fall_back_to_action_palette() {
+        let bad_hex = deck_key("Stop", "not-a-color", DeckAction::ToggleMicMute);
+        let play = DeckKey {
+            visual: KeyVisual::default(),
+            action: DeckAction::StopAll,
+        };
+        assert_eq!(key_color(&play), Color32::from_rgb(168, 58, 56));
+        assert_eq!(
+            key_color(&bad_hex),
+            Color32::from_rgb(108, 78, 162),
+            "invalid hex falls back to the action palette"
+        );
+        let custom = deck_key("Custom", "#112233", DeckAction::StopAll);
+        assert_eq!(key_color(&custom), Color32::from_rgb(0x11, 0x22, 0x33));
+        assert_eq!(normalize_hex(" abcdef "), Some("ABCDEF".to_string()));
+        assert_eq!(normalize_hex("#12345"), None);
+    }
+}

@@ -1,0 +1,513 @@
+//! CPAL (WASAPI / ALSA / CoreAudio) audio backend: device enumeration and live speaker output.
+
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
+
+use crate::backend::{AudioBackend, AudioDeviceInfo, AudioError, DeviceKind};
+use crate::decoder::{convert_channels_interleaved, resample_interleaved};
+use crate::playback::PlaybackEngine;
+
+/// Live OS audio backend backed by CPAL.
+#[derive(Default)]
+pub struct CpalBackend {
+    output_stream: Option<cpal::Stream>,
+    running: bool,
+}
+
+impl CpalBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open the default output speaker device and start pulling rendered frames from `engine`.
+    ///
+    /// Uses a device output config matching the engine's sample rate and channel count when
+    /// supported, otherwise the device default config with conversion in the callback.
+    pub fn start_playback_stream(
+        &mut self,
+        engine: Arc<Mutex<PlaybackEngine>>,
+    ) -> Result<(), AudioError> {
+        self.start_playback_stream_for_device(engine, None)
+    }
+
+    /// Open a playback stream on the output device named `output_device_name`, or the system
+    /// default output device when `None` (or blank).
+    ///
+    /// Any previously running playback stream is stopped before the new stream is opened so
+    /// output devices can be hot-switched cleanly.
+    pub fn start_playback_stream_for_device(
+        &mut self,
+        engine: Arc<Mutex<PlaybackEngine>>,
+        output_device_name: Option<&str>,
+    ) -> Result<(), AudioError> {
+        let host = cpal::default_host();
+        let device = match output_device_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => find_output_device(&host, name)?,
+            None => host
+                .default_output_device()
+                .ok_or_else(|| AudioError::DeviceNotFound("no default output device".into()))?,
+        };
+        let (engine_rate, engine_channels) = {
+            let guard = engine
+                .lock()
+                .map_err(|_| AudioError::Backend("playback engine lock poisoned".into()))?;
+            let config = guard.config();
+            (config.sample_rate.max(1), config.channels.max(1))
+        };
+        let supported = select_output_config(&device, engine_rate, engine_channels)?;
+        let sample_format = supported.sample_format();
+        let config = supported.config();
+        self.stop_playback_stream();
+        let stream = build_output_stream(&device, config, sample_format, engine)?;
+        stream
+            .play()
+            .map_err(|err| AudioError::Backend(format!("failed to start output stream: {err}")))?;
+        self.output_stream = Some(stream);
+        self.running = true;
+        Ok(())
+    }
+
+    /// Stop and release the active speaker output stream, if any.
+    pub fn stop_playback_stream(&mut self) {
+        self.output_stream = None;
+    }
+
+    pub fn is_playback_stream_active(&self) -> bool {
+        self.output_stream.is_some()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+}
+
+impl AudioBackend for CpalBackend {
+    fn name(&self) -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            "cpal-wasapi"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "cpal-alsa"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            "cpal-coreaudio"
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        {
+            "cpal"
+        }
+    }
+
+    fn list_devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioError> {
+        let host = cpal::default_host();
+        let devices = host.devices().map_err(|err| {
+            AudioError::Backend(format!("failed to enumerate audio devices: {err}"))
+        })?;
+        let mut out = Vec::new();
+        for device in devices {
+            let base_id = device
+                .id()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|_| format!("device-{}", out.len()));
+            let raw_name = device.to_string();
+            let name = if raw_name.trim().is_empty() {
+                base_id.clone()
+            } else {
+                raw_name
+            };
+            if device.supports_input()
+                && let Some(config) = device.default_input_config().ok().or_else(|| {
+                    device
+                        .supported_input_configs()
+                        .ok()
+                        .and_then(|mut ranges| ranges.next())
+                        .map(|range| range.with_max_sample_rate())
+                })
+            {
+                out.push(AudioDeviceInfo {
+                    id: format!("{base_id}:input"),
+                    name: name.clone(),
+                    kind: DeviceKind::Input,
+                    sample_rate: config.sample_rate(),
+                    channels: config.channels(),
+                });
+            }
+            if device.supports_output()
+                && let Some(config) = device.default_output_config().ok().or_else(|| {
+                    device
+                        .supported_output_configs()
+                        .ok()
+                        .and_then(|mut ranges| ranges.next())
+                        .map(|range| range.with_max_sample_rate())
+                })
+            {
+                out.push(AudioDeviceInfo {
+                    id: format!("{base_id}:output"),
+                    name,
+                    kind: DeviceKind::Output,
+                    sample_rate: config.sample_rate(),
+                    channels: config.channels(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn start(&mut self) -> Result<(), AudioError> {
+        self.running = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), AudioError> {
+        self.output_stream = None;
+        self.running = false;
+        Ok(())
+    }
+}
+
+fn find_output_device(host: &cpal::Host, name: &str) -> Result<cpal::Device, AudioError> {
+    let devices = host
+        .output_devices()
+        .map_err(|err| AudioError::Backend(format!("failed to enumerate output devices: {err}")))?;
+    let lowered = name.to_lowercase();
+    let mut case_insensitive_match = None;
+    for device in devices {
+        let device_name = device.to_string();
+        if device_name == name || device_name.trim() == name {
+            return Ok(device);
+        }
+        if case_insensitive_match.is_none() && device_name.trim().to_lowercase() == lowered {
+            case_insensitive_match = Some(device);
+        }
+    }
+    case_insensitive_match
+        .ok_or_else(|| AudioError::DeviceNotFound(format!("no output device named '{name}'")))
+}
+
+fn select_output_config(
+    device: &cpal::Device,
+    rate: u32,
+    channels: u16,
+) -> Result<cpal::SupportedStreamConfig, AudioError> {
+    if let Ok(ranges) = device.supported_output_configs() {
+        let mut fallback = None;
+        for range in ranges {
+            if range.channels() == channels && range.contains_rate(rate) {
+                let candidate = range.with_sample_rate(rate);
+                if candidate.sample_format() == SampleFormat::F32 {
+                    return Ok(candidate);
+                }
+                if fallback.is_none() {
+                    fallback = Some(candidate);
+                }
+            }
+        }
+        if let Some(config) = fallback {
+            return Ok(config);
+        }
+    }
+    // Fallback when no device config matches the engine format. Rate conversion in the output
+    // callback restarts interpolation each block, which can click at block boundaries.
+    // shortcut: per-callback resampling when device rejects engine rate/channels, upgrade to a
+    // stateful streaming resampler when that mismatch is common on real hardware.
+    device
+        .default_output_config()
+        .map_err(|err| AudioError::Backend(format!("no output config available: {err}")))
+}
+
+fn build_output_stream(
+    device: &cpal::Device,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    engine: Arc<Mutex<PlaybackEngine>>,
+) -> Result<cpal::Stream, AudioError> {
+    match sample_format {
+        SampleFormat::F32 => build_typed_stream::<f32>(device, config, engine),
+        SampleFormat::F64 => build_typed_stream::<f64>(device, config, engine),
+        SampleFormat::I16 => build_typed_stream::<i16>(device, config, engine),
+        SampleFormat::U16 => build_typed_stream::<u16>(device, config, engine),
+        SampleFormat::I32 => build_typed_stream::<i32>(device, config, engine),
+        SampleFormat::U32 => build_typed_stream::<u32>(device, config, engine),
+        SampleFormat::I8 => build_typed_stream::<i8>(device, config, engine),
+        SampleFormat::U8 => build_typed_stream::<u8>(device, config, engine),
+        SampleFormat::I64 => build_typed_stream::<i64>(device, config, engine),
+        SampleFormat::U64 => build_typed_stream::<u64>(device, config, engine),
+        SampleFormat::I24 => build_typed_stream::<cpal::I24>(device, config, engine),
+        SampleFormat::U24 => build_typed_stream::<cpal::U24>(device, config, engine),
+        other => Err(AudioError::Backend(format!(
+            "unsupported output sample format: {other}"
+        ))),
+    }
+}
+
+fn build_typed_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    engine: Arc<Mutex<PlaybackEngine>>,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let stream_channels = usize::from(config.channels.max(1));
+    let stream_rate = config.sample_rate.max(1);
+    let device_channels = config.channels.max(1);
+    let mut mic_in: Vec<f32> = Vec::new();
+    let mut mic_out: Vec<f32> = Vec::new();
+    let mut speaker_out: Vec<f32> = Vec::new();
+    let mut resampled: Vec<f32> = Vec::new();
+    let mut converted: Vec<f32> = Vec::new();
+
+    device
+        .build_output_stream::<T, _, _>(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let frames = data.len() / stream_channels;
+                if frames == 0 {
+                    return;
+                }
+                let Ok(mut engine) = engine.lock() else {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                };
+                let (engine_rate, engine_channels) = {
+                    let cfg = engine.config();
+                    (cfg.sample_rate.max(1), cfg.channels.max(1))
+                };
+                let engine_channels = usize::from(engine_channels);
+                let in_frames = if engine_rate == stream_rate {
+                    frames
+                } else {
+                    ((frames as u128 * u128::from(engine_rate) + u128::from(stream_rate) - 1)
+                        / u128::from(stream_rate)) as usize
+                };
+                let samples_needed = in_frames * engine_channels;
+                if mic_in.len() < samples_needed {
+                    mic_in.resize(samples_needed, 0.0);
+                    mic_out.resize(samples_needed, 0.0);
+                    speaker_out.resize(samples_needed, 0.0);
+                }
+                let rendered = engine.render_block(
+                    &mic_in[..samples_needed],
+                    &mut mic_out[..samples_needed],
+                    &mut speaker_out[..samples_needed],
+                );
+                drop(engine);
+                let rendered_samples = &speaker_out[..rendered * engine_channels];
+
+                let rate_converted: &[f32] = if engine_rate == stream_rate {
+                    rendered_samples
+                } else {
+                    resampled.clear();
+                    resampled.extend(resample_interleaved(
+                        rendered_samples,
+                        engine_channels as u16,
+                        engine_rate,
+                        stream_rate,
+                    ));
+                    &resampled
+                };
+                let final_samples: &[f32] = if engine_channels == stream_channels {
+                    rate_converted
+                } else {
+                    converted.clear();
+                    converted.extend(convert_channels_interleaved(
+                        rate_converted,
+                        engine_channels as u16,
+                        device_channels,
+                    ));
+                    &converted
+                };
+                for (index, sample) in data.iter_mut().enumerate() {
+                    *sample = T::from_sample(final_samples.get(index).copied().unwrap_or(0.0));
+                }
+            },
+            move |err| {
+                eprintln!("deckpad-audio: output stream error: {err}");
+            },
+            None,
+        )
+        .map_err(|err| AudioError::Backend(format!("failed to build output stream: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpal_backend_lists_real_devices() {
+        let backend = CpalBackend::new();
+        let expected_name = if cfg!(target_os = "windows") {
+            "cpal-wasapi"
+        } else if cfg!(target_os = "linux") {
+            "cpal-alsa"
+        } else if cfg!(target_os = "macos") {
+            "cpal-coreaudio"
+        } else {
+            "cpal"
+        };
+        assert_eq!(backend.name(), expected_name);
+        let devices = backend
+            .list_devices()
+            .expect("CPAL device enumeration failed");
+        for device in &devices {
+            assert!(!device.id.is_empty(), "empty device id: {device:?}");
+            assert!(!device.name.is_empty(), "empty device name: {device:?}");
+            assert!(device.sample_rate > 0, "zero sample rate: {device:?}");
+            assert!(device.channels > 0, "zero channels: {device:?}");
+            assert!(
+                matches!(device.kind, DeviceKind::Input | DeviceKind::Output),
+                "unexpected device kind: {device:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_devices_matches_host_outputs_and_defaults() {
+        let backend = CpalBackend::new();
+        let listed = backend
+            .list_devices()
+            .expect("CPAL device enumeration failed");
+        let host = cpal::default_host();
+
+        let mut ids: Vec<&str> = listed.iter().map(|device| device.id.as_str()).collect();
+        ids.sort_unstable();
+        let total = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate device ids: {listed:?}");
+
+        let has_config = |device: &cpal::Device, input: bool| {
+            if input {
+                device.default_input_config().is_ok()
+                    || device
+                        .supported_input_configs()
+                        .is_ok_and(|mut ranges| ranges.next().is_some())
+            } else {
+                device.default_output_config().is_ok()
+                    || device
+                        .supported_output_configs()
+                        .is_ok_and(|mut ranges| ranges.next().is_some())
+            }
+        };
+        let matches_entry = |entry: &&AudioDeviceInfo,
+                             kind: DeviceKind,
+                             name: &str,
+                             id: Option<&str>,
+                             suffix: &str| {
+            entry.kind == kind
+                && entry.name == name
+                && id.is_none_or(|id| entry.id == format!("{id}:{suffix}"))
+        };
+
+        let host_devices: Vec<_> = host
+            .devices()
+            .expect("host device enumeration failed")
+            .collect();
+        let mut expected_count = 0usize;
+        for device in &host_devices {
+            let name = device.to_string();
+            let id = device.id().ok().map(|id| id.to_string());
+            for (supported, input, kind, suffix) in [
+                (device.supports_input(), true, DeviceKind::Input, "input"),
+                (
+                    device.supports_output(),
+                    false,
+                    DeviceKind::Output,
+                    "output",
+                ),
+            ] {
+                if !supported || !has_config(device, input) {
+                    continue;
+                }
+                expected_count += 1;
+                let matched = listed
+                    .iter()
+                    .filter(|entry| matches_entry(entry, kind, &name, id.as_deref(), suffix))
+                    .count();
+                assert_eq!(
+                    matched, 1,
+                    "expected one {kind:?} entry for {name:?} ({id:?}) in {listed:?}"
+                );
+            }
+        }
+        assert_eq!(
+            listed.len(),
+            expected_count,
+            "listed devices do not match host enumeration: {listed:?}"
+        );
+
+        if let Some(default_output) = host.default_output_device() {
+            let name = default_output.to_string();
+            let id = default_output.id().ok().map(|id| id.to_string());
+            let matched = listed
+                .iter()
+                .filter(|entry| {
+                    matches_entry(entry, DeviceKind::Output, &name, id.as_deref(), "output")
+                })
+                .count();
+            assert_eq!(
+                matched, 1,
+                "default output {name:?} missing from {listed:?}"
+            );
+        }
+        if let Some(default_input) = host.default_input_device() {
+            let name = default_input.to_string();
+            let id = default_input.id().ok().map(|id| id.to_string());
+            let matched = listed
+                .iter()
+                .filter(|entry| {
+                    matches_entry(entry, DeviceKind::Input, &name, id.as_deref(), "input")
+                })
+                .count();
+            assert_eq!(matched, 1, "default input {name:?} missing from {listed:?}");
+        }
+    }
+
+    #[test]
+    fn start_playback_stream_for_device_rejects_unknown_output_device() {
+        let mut backend = CpalBackend::new();
+        let engine = Arc::new(Mutex::new(PlaybackEngine::new(
+            crate::playback::PlaybackConfig::default(),
+        )));
+        let missing = "DeckPad Missing Output Device (test)";
+        let error = backend
+            .start_playback_stream_for_device(engine, Some(missing))
+            .expect_err("selecting an unknown output device must fail");
+        match error {
+            AudioError::DeviceNotFound(message) => {
+                assert!(
+                    message.contains(missing),
+                    "missing device error should name {missing:?}, got {message:?}"
+                );
+            }
+            other => panic!("expected DeviceNotFound for missing device, got {other:?}"),
+        }
+        assert!(!backend.is_playback_stream_active());
+        assert!(!backend.is_running());
+    }
+
+    #[test]
+    fn default_backend_prefers_cpal_when_host_available() {
+        let backend = crate::default_backend();
+        if <cpal::Host as cpal::traits::HostTrait>::is_available() {
+            assert!(
+                backend.name().starts_with("cpal"),
+                "backend = {}",
+                backend.name()
+            );
+        } else {
+            assert!(
+                backend.name().ends_with("(stub)"),
+                "backend = {}",
+                backend.name()
+            );
+        }
+    }
+}

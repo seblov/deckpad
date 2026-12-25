@@ -1,18 +1,21 @@
-//! Native `egui` (`eframe`) desktop GUI client for `deckpad-daemon`.
-//!
-//! `eframe` / `egui` and system-tray crates will be added in Phase 4 once the daemon IPC
-//! and audio/Stream Deck engines are wired up.
+//! Native `egui` (`eframe`) desktop GUI client for DeckPad.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use anyhow::Result;
-use deckpad_core::config::AppConfig;
-use tracing::info;
+use deckpad_gui::app::{APP_TITLE, DeckPadApp};
+use eframe::egui;
 
-fn main() -> Result<()> {
-    tracing_subscriber::fmt().init();
-    let config = AppConfig::default();
-    info!(
-        routing = ?config.audio.default_routing,
-        "deckpad-gui initialized (baseline scaffold; egui UI scheduled for Phase 4)"
-    );
-    Ok(())
+fn main() -> eframe::Result {
+    let _ = tracing_subscriber::fmt().try_init();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([980.0, 620.0])
+            .with_title(APP_TITLE),
+        ..Default::default()
+    };
+    eframe::run_native(
+        APP_TITLE,
+        options,
+        Box::new(|cc| Ok(Box::new(DeckPadApp::new(cc)))),
+    )
 }

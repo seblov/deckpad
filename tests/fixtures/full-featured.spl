@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Soundlist>
+  <Sound hash="305419896-65536-101" url="C:\DeckpadFixtures\alpha.wav" artist="Deckpad" title="Alpha" duration="0:05" addedOn="2026-02-01" keyModifiers="2" key="65" color="FF8800" customTag="intro"/>
+  <Sound hash="305419896-65536-102" url="C:\DeckpadFixtures\beta.wav" artist="" title="Beta" duration="1:05" addedOn="2026-02-02" numCode="12" color="00AACC" customTag="outro"/>
+  <Sound hash="305419896-65536-103" url="C:\DeckpadFixtures\gamma.wav" artist="Deckpad" title="Gamma" duration="0:02" addedOn="2026-02-03"/>
+  <Categories>
+    <Category type="1" icon="stock_icon_cat_list" hidden="true"/>
+    <Category name="My Sounds" icon="stock_icon_cat_home" recordings="true" color="336699" index="5" keyModifiers="4" key="66">
+      <Sound id="0"/>
+      <Sound id="2"/>
+    </Category>
+    <Category name="Effects" icon="stock_icon_cat_dir" color="0A0B0C" index="07" numCode="3">
+      <Sound id="1"/>
+    </Category>
+  </Categories>
+  <Hotbar>
+    <HotbarPage>
+      <HotbarItem id="0" soundId="0"/>
+      <HotbarItem id="1" soundId="2"/>
+    </HotbarPage>
+    <HotbarPage>
+      <HotbarItem id="0" soundId="1"/>
+    </HotbarPage>
+    <HotbarPage/>
+  </Hotbar>
+</Soundlist>

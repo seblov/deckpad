@@ -1,0 +1,1381 @@
+//! Runtime state owned by `deckpad-daemon`: configuration, sound library, playback, and decks.
+
+use crate::deck_hw::is_elgato_streamdeck_running;
+use crate::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyDispatcher, HotkeyTarget};
+use crate::ptt::{MockPttDriver, PttController, PttDriver, PttMode};
+use deckpad_audio::{
+    CpalBackend, Envelope, FadeCurve, PlaybackConfig, PlaybackEngine, SoundClip, apply_gain,
+    db_to_linear, decode_file, linear_to_db, routes_mic,
+};
+use deckpad_core::config::AppConfig;
+use deckpad_core::deck::{DeckAction, DeckKey, KeyVisual};
+use deckpad_core::ipc::{DaemonStatus, PhysicalDeckInfo};
+use deckpad_core::library::DeckStore;
+use deckpad_core::sound::{Category, CategoryId, RoutingTarget, SoundEdit, SoundEntry, SoundId};
+use deckpad_streamdeck::{
+    ActionExecutor, DeckEvent, DeckInput, DeckManager, DeviceDescriptor,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Numeric category ID of the built-in, synthetic all-sounds category.
+pub const ALL_SOUNDS_CATEGORY_INDEX: i32 = 1;
+
+/// Brightness percent reported for a deck before any `SetDeckBrightness` call.
+const DEFAULT_DECK_BRIGHTNESS: u8 = 80;
+
+/// Playback state reported by the Soundpad Remote Control API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayStatus {
+    Stopped,
+    Playing,
+    Paused,
+    Seeking,
+}
+
+impl PlayStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "STOPPED",
+            Self::Playing => "PLAYING",
+            Self::Paused => "PAUSED",
+            Self::Seeking => "SEEKING",
+        }
+    }
+}
+
+/// Snapshot of active playback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackState {
+    pub status: PlayStatus,
+    /// 1-based Soundpad-compatible index of the active sound.
+    pub active_sound_index: Option<u32>,
+    pub active_sound_id: Option<SoundId>,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self {
+            status: PlayStatus::Stopped,
+            active_sound_index: None,
+            active_sound_id: None,
+            position_ms: 0,
+            duration_ms: 0,
+        }
+    }
+}
+
+/// Active recording source, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingSource {
+    Speakers,
+    Microphone,
+}
+
+/// Resolution of a numeric Remote Control category index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCategory {
+    AllSounds,
+    Normal {
+        index: i32,
+        id: CategoryId,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayError {
+    CategoryNotFound,
+    OutOfRange,
+    Empty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddCategoryError {
+    AllSounds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveCategoryError {
+    NotFound,
+    AllSounds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddSoundError {
+    CategoryNotFound,
+}
+
+/// Complete mutable state of the daemon.
+pub struct DaemonState {
+    pub config: AppConfig,
+    pub backend_name: String,
+    pub sounds: Vec<SoundEntry>,
+    pub categories: Vec<Category>,
+    pub playback: PlaybackState,
+    /// Live audio engine rendered by the CPAL output callback.
+    pub playback_engine: Arc<Mutex<PlaybackEngine>>,
+    /// Persisted deck profiles loaded from `decks.json` (when present).
+    pub deck_store: DeckStore,
+    /// Decoded clips at engine format keyed by source path.
+    decoded_clips: HashMap<PathBuf, SoundClip>,
+    /// Master output volume as a percentage in `0..=100`.
+    pub master_volume: u8,
+    /// Master output volume in decibels (kept in sync with `master_volume`).
+    pub master_volume_db: f32,
+    pub mic_muted: bool,
+    pub routing: RoutingTarget,
+    /// 0-based index into `sounds` selected by the UI/Remote Control API.
+    pub selected_sound_index: Option<usize>,
+    /// Numeric category ID currently selected (`1` is all sounds).
+    pub selected_category: i32,
+    pub search_query: String,
+    pub recording: Option<RecordingSource>,
+    pub is_trial: bool,
+    pub decks: DeckManager,
+    pub action_executor: ActionExecutor,
+    /// Automatic Push-to-Talk key controller (defaults to an inert mock driver).
+    pub ptt: PttController,
+    /// Sound hotkey bindings and dispatch state.
+    pub hotkeys: HotkeyDispatcher,
+    /// Where `config` is persisted; `None` keeps config in memory only (tests).
+    pub config_path: Option<PathBuf>,
+    /// Live speaker output backend, attached by the daemon process for hot-switching.
+    pub cpal_backend: Option<Arc<Mutex<CpalBackend>>>,
+    /// Last brightness percent set per deck.
+    deck_brightness: HashMap<String, u8>,
+    previously_played: Option<u32>,
+    rng_state: u64,
+}
+
+impl Default for DaemonState {
+    fn default() -> Self {
+        Self::new(AppConfig::default())
+    }
+}
+
+impl DaemonState {
+    pub fn new(config: AppConfig) -> Self {
+        let master_volume_db = config.audio.master_volume_db;
+        let master_volume = db_to_volume_percent(master_volume_db);
+        let routing = config.audio.default_routing;
+        let engine_config = PlaybackConfig {
+            monitor_volume: f32::from(master_volume) / 100.0,
+            block_voice: config.audio.mute_mic_during_playback,
+            ..PlaybackConfig::default()
+        };
+        let playback_engine = Arc::new(Mutex::new(PlaybackEngine::new(engine_config)));
+        let mut ptt = PttController::new(Box::new(MockPttDriver::new()));
+        if let Some(binding) = config
+            .hotkeys
+            .ptt_key
+            .as_deref()
+            .and_then(HotkeyBinding::parse)
+        {
+            ptt.configure(Some(binding.vk_code), PttMode::PressAndHold);
+        }
+        Self {
+            config,
+            backend_name: String::new(),
+            sounds: Vec::new(),
+            categories: Vec::new(),
+            playback: PlaybackState::default(),
+            playback_engine,
+            deck_store: DeckStore::default(),
+            decoded_clips: HashMap::new(),
+            master_volume,
+            master_volume_db,
+            mic_muted: false,
+            routing,
+            selected_sound_index: None,
+            selected_category: ALL_SOUNDS_CATEGORY_INDEX,
+            search_query: String::new(),
+            recording: None,
+            is_trial: false,
+            decks: DeckManager::new(),
+            action_executor: ActionExecutor,
+            ptt,
+            hotkeys: HotkeyDispatcher::new(),
+            config_path: None,
+            cpal_backend: None,
+            deck_brightness: HashMap::new(),
+            previously_played: None,
+            rng_state: seed_rng(),
+        }
+    }
+
+    /// Build state pre-populated with a library (sorted by 1-based index).
+    pub fn with_library(
+        config: AppConfig,
+        mut sounds: Vec<SoundEntry>,
+        categories: Vec<Category>,
+    ) -> Self {
+        let mut state = Self::new(config);
+        sounds.sort_by_key(|sound| sound.index);
+        state.sounds = sounds;
+        state.categories = categories;
+        state.rebuild_hotkey_bindings();
+        state
+    }
+
+    /// Install the PTT driver used for synthetic key injection (e.g. `SendInput` on Windows).
+    pub fn set_ptt_driver(&mut self, driver: Box<dyn PttDriver>) {
+        self.ptt.set_driver(driver);
+    }
+
+    /// Replace configuration and resync live state (master volume, PTT, hotkeys, voice blocking).
+    pub fn apply_config(&mut self, config: AppConfig) {
+        let master_volume_db = config.audio.master_volume_db;
+        let block_voice = self.mic_muted || config.audio.mute_mic_during_playback;
+        let ptt_key = config
+            .hotkeys
+            .ptt_key
+            .as_deref()
+            .and_then(HotkeyBinding::parse)
+            .map(|binding| binding.vk_code);
+        self.config = config;
+        self.set_master_volume_db(master_volume_db);
+        self.ptt.configure(ptt_key, PttMode::PressAndHold);
+        self.sync_ptt();
+        self.rebuild_hotkey_bindings();
+        self.engine().config_mut().block_voice = block_voice;
+    }
+
+    /// Persist `config` to `config_path` when one is configured, logging failures.
+    pub fn save_config(&self) {
+        let Some(path) = self.config_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = self.config.save_to_file(path) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to save config");
+        }
+    }
+
+    /// Rebuild hotkey bindings from each sound's `hotkey` string.
+    pub fn rebuild_hotkey_bindings(&mut self) {
+        self.hotkeys.clear();
+        for sound in &self.sounds {
+            if let Some(binding) = sound.hotkey.as_deref().and_then(HotkeyBinding::parse) {
+                self.hotkeys.bind(binding, HotkeyTarget::SoundId(sound.id));
+            }
+        }
+    }
+
+    pub fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            backend_name: self.backend_name.clone(),
+            active_sounds: usize::from(self.playback.status != PlayStatus::Stopped),
+            is_paused: self.playback.status == PlayStatus::Paused,
+            mic_muted: self.mic_muted,
+            master_volume_db: self.master_volume_db,
+            connected_decks: self
+                .decks
+                .list_decks()
+                .into_iter()
+                .map(|deck| deck.id.clone())
+                .collect(),
+        }
+    }
+
+    pub fn set_master_volume_percent(&mut self, percent: i32) {
+        let clamped = percent.clamp(0, 100) as u8;
+        self.master_volume = clamped;
+        self.master_volume_db = if clamped == 0 {
+            linear_to_db(0.0)
+        } else {
+            linear_to_db(f32::from(clamped) / 100.0)
+        };
+        self.sync_engine_volume();
+    }
+
+    pub fn set_master_volume_db(&mut self, db: f32) {
+        self.master_volume_db = db;
+        self.master_volume = db_to_volume_percent(db);
+        self.sync_engine_volume();
+    }
+
+    pub fn set_mic_muted(&mut self, muted: bool) {
+        self.mic_muted = muted;
+        let block_voice = muted || self.config.audio.mute_mic_during_playback;
+        let mut engine = self.engine();
+        engine.config_mut().block_voice = block_voice;
+    }
+
+    fn sync_engine_volume(&mut self) {
+        let monitor_volume = f32::from(self.master_volume) / 100.0;
+        self.engine().config_mut().monitor_volume = monitor_volume;
+    }
+
+    fn engine(&self) -> std::sync::MutexGuard<'_, PlaybackEngine> {
+        self.playback_engine
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    // --- Library and category helpers -------------------------------------------------
+
+    /// Resolve a numeric Remote Control category index. `1` is all sounds; normal
+    /// categories are numbered `2..=categories.len() + 1` in stored order.
+    pub fn resolve_category(&self, index: i32) -> Option<ResolvedCategory> {
+        if index == ALL_SOUNDS_CATEGORY_INDEX {
+            return Some(ResolvedCategory::AllSounds);
+        }
+        let category = self.category_at_index(index)?;
+        Some(ResolvedCategory::Normal {
+            index,
+            id: category.id,
+            name: category.name.clone(),
+        })
+    }
+
+    /// Normal category at numeric index `>= 2`.
+    pub fn category_at_index(&self, index: i32) -> Option<&Category> {
+        if index < 2 {
+            return None;
+        }
+        self.categories.get((index - 2) as usize)
+    }
+
+    /// 0-based positions into `sounds` belonging to category `index`.
+    pub fn sounds_in_category(&self, index: i32) -> Option<Vec<usize>> {
+        if index == ALL_SOUNDS_CATEGORY_INDEX {
+            return Some((0..self.sounds.len()).collect());
+        }
+        let category = self.category_at_index(index)?;
+        Some(
+            self.sounds
+                .iter()
+                .enumerate()
+                .filter(|(_, sound)| sound.category_id == Some(category.id))
+                .map(|(position, _)| position)
+                .collect(),
+        )
+    }
+
+    /// Numeric indices of categories nested directly below `parent_id`.
+    pub fn child_category_indices(&self, parent_id: CategoryId) -> Vec<i32> {
+        self.categories
+            .iter()
+            .enumerate()
+            .filter(|(_, category)| category.parent_id == Some(parent_id))
+            .map(|(position, _)| position as i32 + 2)
+            .collect()
+    }
+
+    /// Numeric indices of top-level normal categories (all-sounds is implicit first).
+    pub fn top_level_category_indices(&self) -> Vec<i32> {
+        self.categories
+            .iter()
+            .enumerate()
+            .filter(|(_, category)| category.parent_id.is_none())
+            .map(|(position, _)| position as i32 + 2)
+            .collect()
+    }
+
+    pub fn add_category(
+        &mut self,
+        name: String,
+        parent_index: i32,
+    ) -> Result<i32, AddCategoryError> {
+        if parent_index == ALL_SOUNDS_CATEGORY_INDEX {
+            return Err(AddCategoryError::AllSounds);
+        }
+        let parent_id = match self.resolve_category(parent_index) {
+            Some(ResolvedCategory::Normal { id, .. }) => Some(id),
+            Some(ResolvedCategory::AllSounds) => return Err(AddCategoryError::AllSounds),
+            // Soundpad's observed path queues the add and returns R-200 for an
+            // unknown parent; we create it at the top level.
+            None => None,
+        };
+        let id = CategoryId::new();
+        self.categories.push(Category {
+            id,
+            name,
+            parent_id,
+        });
+        Ok(self.categories.len() as i32 + 1)
+    }
+
+    pub fn remove_category(&mut self, index: i32) -> Result<(), RemoveCategoryError> {
+        if index == ALL_SOUNDS_CATEGORY_INDEX {
+            return Err(RemoveCategoryError::AllSounds);
+        }
+        let Some(category) = self.category_at_index(index) else {
+            return Err(RemoveCategoryError::NotFound);
+        };
+        let id = category.id;
+        self.categories.retain(|candidate| candidate.id != id);
+        for sound in &mut self.sounds {
+            if sound.category_id == Some(id) {
+                sound.category_id = None;
+            }
+        }
+        for category in &mut self.categories {
+            if category.parent_id == Some(id) {
+                category.parent_id = None;
+            }
+        }
+        if self.selected_category == index {
+            self.selected_category = ALL_SOUNDS_CATEGORY_INDEX;
+        } else if self.selected_category > index {
+            self.selected_category -= 1;
+        }
+        Ok(())
+    }
+
+    /// Insert a sound into `category_index` at a 1-based position
+    /// (`None` appends). All sound indices are renumbered contiguously.
+    pub fn insert_sound(
+        &mut self,
+        path: PathBuf,
+        category_index: i32,
+        position: Option<i32>,
+    ) -> Result<SoundId, AddSoundError> {
+        let category_id = match self.resolve_category(category_index) {
+            Some(ResolvedCategory::AllSounds) => None,
+            Some(ResolvedCategory::Normal { id, .. }) => Some(id),
+            None => return Err(AddSoundError::CategoryNotFound),
+        };
+        let title = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let id = SoundId::new();
+        let entry = SoundEntry {
+            id,
+            index: 0,
+            title,
+            path,
+            duration_ms: None,
+            hotkey: None,
+            category_id,
+            edit: SoundEdit::default(),
+        };
+
+        let target_positions: Vec<usize> = if category_index == ALL_SOUNDS_CATEGORY_INDEX {
+            (0..self.sounds.len()).collect()
+        } else {
+            self.sounds
+                .iter()
+                .enumerate()
+                .filter(|(_, sound)| sound.category_id == category_id)
+                .map(|(position, _)| position)
+                .collect()
+        };
+        let local_position = match position {
+            None => target_positions.len(),
+            Some(raw) => {
+                let converted = if raw > 0 { raw - 1 } else { raw };
+                if converted < 0 {
+                    0
+                } else {
+                    converted as usize
+                }
+            }
+        };
+        let global_position = if local_position >= target_positions.len() {
+            target_positions
+                .last()
+                .map_or(self.sounds.len(), |&last| last + 1)
+        } else {
+            target_positions[local_position]
+        };
+        let insert_at = global_position.min(self.sounds.len());
+        self.sounds.insert(insert_at, entry);
+        self.renumber_sounds();
+        self.rebuild_hotkey_bindings();
+        Ok(id)
+    }
+
+    pub fn remove_selected_sound(&mut self) -> Option<SoundId> {
+        let position = self.selected_sound_index?;
+        if position >= self.sounds.len() {
+            self.selected_sound_index = None;
+            return None;
+        }
+        let removed = self.sounds.remove(position);
+        if self.playback.active_sound_id == Some(removed.id) {
+            self.stop_playback();
+        }
+        self.renumber_sounds();
+        self.rebuild_hotkey_bindings();
+        self.selected_sound_index = if self.sounds.is_empty() {
+            None
+        } else {
+            Some(position.min(self.sounds.len() - 1))
+        };
+        Some(removed.id)
+    }
+
+    fn renumber_sounds(&mut self) {
+        for (position, sound) in self.sounds.iter_mut().enumerate() {
+            sound.index = (position + 1) as u32;
+        }
+        if let Some(active_id) = self.playback.active_sound_id
+            && let Some(position) = self.sounds.iter().position(|sound| sound.id == active_id)
+        {
+            self.playback.active_sound_index = Some((position + 1) as u32);
+        }
+    }
+
+    // --- Playback ---------------------------------------------------------------------
+
+    pub fn start_playback_at(&mut self, sound_position: usize, routing: Option<RoutingTarget>) {
+        self.start_playback_internal(sound_position, routing, false);
+    }
+
+    fn start_playback_internal(
+        &mut self,
+        sound_position: usize,
+        routing: Option<RoutingTarget>,
+        hotkey: bool,
+    ) {
+        let Some(sound) = self.sounds.get(sound_position).cloned() else {
+            return;
+        };
+        if let Some(previous) = self.playback.active_sound_index {
+            self.previously_played = Some(previous);
+        }
+        self.playback.status = PlayStatus::Playing;
+        self.playback.active_sound_index = Some(sound.index);
+        self.playback.active_sound_id = Some(sound.id);
+        self.playback.position_ms = 0;
+        self.playback.duration_ms = sound.duration_ms.unwrap_or(0);
+        if let Some(target) = routing {
+            self.routing = target;
+        }
+        let routing = routing.unwrap_or(self.routing);
+        // PTT key-down precedes audio start per docs/re/dsp-normalization.md §8.3.
+        self.sync_ptt();
+        self.play_in_engine(&sound, routing, hotkey);
+    }
+
+    /// Dispatch a hotkey press against the sound bindings. Returns `true` when the hotkey
+    /// matched a binding and stopped or started playback.
+    pub fn trigger_hotkey(&mut self, binding: HotkeyBinding) -> bool {
+        if !self.config.hotkeys.global_hotkeys_enabled {
+            return false;
+        }
+        let active = self.playback.active_sound_id.map(HotkeyTarget::SoundId);
+        match self.hotkeys.dispatch(binding, active) {
+            HotkeyAction::Unbound => false,
+            HotkeyAction::Stop => {
+                self.stop_playback();
+                true
+            }
+            HotkeyAction::Play { target } => {
+                let position = match target {
+                    HotkeyTarget::SoundId(id) => {
+                        self.sounds.iter().position(|sound| sound.id == id)
+                    }
+                    HotkeyTarget::Index(index) => {
+                        self.sounds.iter().position(|sound| sound.index == index)
+                    }
+                };
+                let Some(position) = position else {
+                    return false;
+                };
+                self.start_playback_internal(position, None, true);
+                true
+            }
+        }
+    }
+
+    fn sync_ptt(&mut self) {
+        let mic_active = self.playback.status != PlayStatus::Stopped && routes_mic(self.routing);
+        self.ptt.set_mic_active(mic_active);
+    }
+
+    fn play_in_engine(&mut self, sound: &SoundEntry, routing: RoutingTarget, hotkey: bool) {
+        let Some(cached) = self.decoded_clip(&sound.path) else {
+            // Missing or undecodable files keep the legacy state-only behavior and silence any
+            // live voice so daemon state and audible output stay consistent.
+            self.engine().stop();
+            return;
+        };
+        let mut clip = cached;
+        apply_sound_edit(&mut clip, &sound.edit);
+        let mode = self.config.audio.playback_mode;
+        let played = {
+            let mut engine = self.engine();
+            match engine.play(clip, mode, routing, hotkey) {
+                Ok(()) => Some((engine.duration_ms(), engine.position_ms())),
+                Err(err) => {
+                    tracing::warn!(
+                        sound = %sound.title,
+                        path = %sound.path.display(),
+                        error = %err,
+                        "playback engine rejected decoded clip"
+                    );
+                    None
+                }
+            }
+        };
+        if let Some((duration_ms, position_ms)) = played {
+            self.playback.duration_ms = duration_ms;
+            self.playback.position_ms = position_ms;
+        }
+    }
+
+    fn decoded_clip(&mut self, path: &Path) -> Option<SoundClip> {
+        if !path.is_file() {
+            return None;
+        }
+        if let Some(clip) = self.decoded_clips.get(path) {
+            return Some(clip.clone());
+        }
+        let (sample_rate, channels) = {
+            let engine = self.engine();
+            let config = engine.config();
+            (config.sample_rate.max(1), config.channels.max(1))
+        };
+        match decode_file(path, sample_rate, channels) {
+            Ok(decoded) => {
+                let clip = SoundClip::new(decoded.samples, channels, sample_rate);
+                // shortcut: one decoded clip per path with no eviction/reload check; add LRU and
+                // file-stamp invalidation when large libraries or on-disk edits matter.
+                self.decoded_clips.insert(path.to_path_buf(), clip.clone());
+                Some(clip)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to decode sound clip"
+                );
+                None
+            }
+        }
+    }
+
+    pub fn stop_playback(&mut self) {
+        self.playback = PlaybackState::default();
+        self.engine().stop();
+        self.sync_ptt();
+    }
+
+    /// Returns `true` if the status changed.
+    pub fn toggle_pause(&mut self) -> bool {
+        let changed = match self.playback.status {
+            PlayStatus::Paused => {
+                self.playback.status = PlayStatus::Playing;
+                true
+            }
+            PlayStatus::Playing | PlayStatus::Seeking => {
+                self.playback.status = PlayStatus::Paused;
+                true
+            }
+            // Soundpad dispatches UI event 2 when stopped; no playback change.
+            PlayStatus::Stopped => false,
+        };
+        if changed {
+            self.engine().toggle_pause();
+        }
+        changed
+    }
+
+    pub fn seek_to_ms(&mut self, ms: i32) {
+        let mut target = ms.max(0) as u64;
+        if self.playback.duration_ms > 0 {
+            target = target.min(self.playback.duration_ms);
+        }
+        self.playback.position_ms = target;
+        self.engine().seek_ms(target);
+    }
+
+    pub fn jump_by_ms(&mut self, delta: i32) {
+        let target = self.playback.position_ms as i64 + i64::from(delta);
+        let mut clamped = target.max(0) as u64;
+        if self.playback.duration_ms > 0 {
+            clamped = clamped.min(self.playback.duration_ms);
+        }
+        self.playback.position_ms = clamped;
+        self.engine().seek_ms(clamped);
+    }
+
+    pub fn play_sound_index(&mut self, index: i32, routing: Option<RoutingTarget>) -> bool {
+        if index < 1 || index as usize > self.sounds.len() {
+            return false;
+        }
+        self.start_playback_at(index as usize - 1, routing);
+        true
+    }
+
+    pub fn play_from_category(
+        &mut self,
+        category_index: i32,
+        sound_index: i32,
+        routing: Option<RoutingTarget>,
+    ) -> Result<(), PlayError> {
+        let resolved_index = if category_index == -1 {
+            self.selected_category
+        } else {
+            category_index
+        };
+        let Some(indices) = self.sounds_in_category(resolved_index) else {
+            return Err(PlayError::CategoryNotFound);
+        };
+        if sound_index < 1 || sound_index as usize > indices.len() {
+            return Err(PlayError::OutOfRange);
+        }
+        let position = indices[sound_index as usize - 1];
+        self.start_playback_at(position, routing);
+        Ok(())
+    }
+
+    pub fn play_random(
+        &mut self,
+        category_index: Option<i32>,
+        routing: Option<RoutingTarget>,
+    ) -> Result<(), PlayError> {
+        let resolved_index = match category_index {
+            None => ALL_SOUNDS_CATEGORY_INDEX,
+            Some(-1) => self.selected_category,
+            Some(index) => index,
+        };
+        let Some(indices) = self.sounds_in_category(resolved_index) else {
+            return Err(PlayError::CategoryNotFound);
+        };
+        if indices.is_empty() {
+            return Err(PlayError::Empty);
+        }
+        let pick = (self.next_random() % indices.len() as u64) as usize;
+        self.start_playback_at(indices[pick], routing);
+        Ok(())
+    }
+
+    pub fn play_relative(&mut self, step: isize) {
+        if self.sounds.is_empty() {
+            return;
+        }
+        let current = self
+            .playback
+            .active_sound_index
+            .and_then(|index| self.sounds.iter().position(|sound| sound.index == index))
+            .or(self.selected_sound_index)
+            .unwrap_or(0);
+        let next = (current as isize + step).clamp(0, self.sounds.len() as isize - 1) as usize;
+        self.selected_sound_index = Some(next);
+        self.start_playback_at(next, None);
+    }
+
+    pub fn play_selected(&mut self) {
+        if let Some(position) = self.selected_sound_index
+            && position < self.sounds.len()
+        {
+            self.start_playback_at(position, None);
+        }
+    }
+
+    pub fn play_current_again(&mut self) {
+        let position = self
+            .playback
+            .active_sound_index
+            .and_then(|index| self.sounds.iter().position(|sound| sound.index == index))
+            .or(self.selected_sound_index);
+        if let Some(position) = position
+            && position < self.sounds.len()
+        {
+            self.start_playback_at(position, None);
+        }
+    }
+
+    pub fn play_previously_played(&mut self) {
+        let position = self.previously_played.and_then(|index| {
+            self.sounds.iter().position(|sound| sound.index == index)
+        });
+        if let Some(position) = position {
+            self.start_playback_at(position, None);
+        }
+    }
+
+    pub fn select_sound_index(&mut self, zero_based: i32) -> bool {
+        if zero_based < 0 || zero_based as usize >= self.sounds.len() {
+            return false;
+        }
+        self.selected_sound_index = Some(zero_based as usize);
+        true
+    }
+
+    pub fn select_category(&mut self, index: i32) -> bool {
+        if self.resolve_category(index).is_none() {
+            return false;
+        }
+        self.selected_category = index;
+        true
+    }
+
+    pub fn select_relative_hit(&mut self, step: isize) {
+        if self.sounds.is_empty() {
+            return;
+        }
+        let current = self.selected_sound_index.unwrap_or(0) as isize;
+        let next = (current + step).clamp(0, self.sounds.len() as isize - 1) as usize;
+        self.selected_sound_index = Some(next);
+    }
+
+    pub fn select_relative_category(&mut self, step: isize) {
+        let mut ids = vec![ALL_SOUNDS_CATEGORY_INDEX];
+        ids.extend(2..=self.categories.len() as i32 + 1);
+        let current = ids
+            .iter()
+            .position(|&id| id == self.selected_category)
+            .unwrap_or(0) as isize;
+        let next = (current + step).clamp(0, ids.len() as isize - 1) as usize;
+        self.selected_category = ids[next];
+    }
+
+    // --- Physical decks ---------------------------------------------------------------
+
+    /// Connected decks with their display metadata, plus whether Elgato's software is running.
+    pub fn list_physical_decks(&self) -> (Vec<PhysicalDeckInfo>, bool) {
+        let decks = self
+            .decks
+            .list_decks()
+            .into_iter()
+            .map(|deck| {
+                let (rows, cols) = deck.kind.grid_size();
+                let name = DeviceDescriptor::for_kind(deck.kind)
+                    .map(|descriptor| descriptor.name.to_string())
+                    .or_else(|| {
+                        self.decks
+                            .profile(&deck.id)
+                            .map(|profile| profile.name.clone())
+                    })
+                    .unwrap_or_else(|| deck.id.clone());
+                PhysicalDeckInfo {
+                    id: deck.id.clone(),
+                    name,
+                    kind: deck.kind,
+                    serial: deck.serial.clone(),
+                    rows,
+                    cols,
+                    brightness: self
+                        .deck_brightness
+                        .get(&deck.id)
+                        .copied()
+                        .unwrap_or(DEFAULT_DECK_BRIGHTNESS),
+                }
+            })
+            .collect();
+        (decks, is_elgato_streamdeck_running())
+    }
+
+    /// Rediscover physical Stream Decks and return newly attached deck IDs.
+    pub fn refresh_physical_decks(&mut self) -> Result<Vec<String>, String> {
+        self.decks
+            .connect_discovered_devices()
+            .map_err(|err| err.to_string())
+    }
+
+    /// Dispatch a key press on a deck (or virtual grid) through the action executor.
+    pub fn trigger_deck_key(&mut self, deck_id: &str, key_index: usize) -> Result<(), String> {
+        let events = ActionExecutor::handle_input(
+            &mut self.decks,
+            deck_id,
+            DeckInput::KeyPress { key_index },
+        )
+        .map_err(|err| err.to_string())?;
+        self.apply_deck_events(events);
+        Ok(())
+    }
+
+    pub fn set_deck_brightness(&mut self, deck_id: &str, percent: u8) -> Result<(), String> {
+        self.decks
+            .set_brightness(deck_id, percent)
+            .map_err(|err| err.to_string())?;
+        self.deck_brightness
+            .insert(deck_id.to_string(), percent.min(100));
+        Ok(())
+    }
+
+    pub fn bind_and_upload_deck_key(
+        &mut self,
+        deck_id: &str,
+        key_index: u8,
+        label: &str,
+        color_hex: &str,
+        sound_index: Option<u32>,
+    ) -> Result<(), String> {
+        let page = self
+            .decks
+            .active_page(deck_id)
+            .ok_or_else(|| format!("deck not found: {deck_id}"))?;
+        let sound_id = sound_index.and_then(|index| {
+            self.sounds
+                .iter()
+                .find(|sound| sound.index == index)
+                .map(|sound| sound.id)
+        });
+        let action = match sound_id {
+            Some(sound_id) => DeckAction::PlaySound {
+                sound_id,
+                routing: None,
+            },
+            // shortcut: core DeckAction has no Noop variant; an empty SendHotkey is ignored on dispatch.
+            None => DeckAction::SendHotkey { chord: String::new() },
+        };
+        let key = DeckKey {
+            visual: KeyVisual {
+                label: label.to_string(),
+                background_hex: Some(color_hex.to_string()),
+                ..KeyVisual::default()
+            },
+            action,
+        };
+        self.decks
+            .set_key_binding(deck_id, page, usize::from(key_index), key)
+            .map_err(|err| err.to_string())?;
+        self.decks
+            .render_and_upload_key(
+                deck_id,
+                key_index,
+                &deckpad_streamdeck::PlaybackState::default(),
+            )
+            .map_err(|err| err.to_string())
+    }
+
+    /// Render and upload every key on the deck's active page.
+    pub fn push_deck_to_hardware(&mut self, deck_id: &str) -> Result<(), String> {
+        let key_count = self
+            .decks
+            .deck(deck_id)
+            .map(|deck| deck.kind.key_count())
+            .ok_or_else(|| format!("deck not found: {deck_id}"))?;
+        let state = deckpad_streamdeck::PlaybackState::default();
+        for key_index in 0..key_count {
+            self.decks
+                .render_and_upload_key(deck_id, key_index as u8, &state)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_physical_deck(&mut self, deck_id: &str) -> Result<(), String> {
+        self.decks.reset_deck(deck_id).map_err(|err| err.to_string())
+    }
+
+    /// Apply actions emitted by [`ActionExecutor`] to daemon state.
+    pub fn apply_deck_events(&mut self, events: Vec<DeckEvent>) {
+        for event in events {
+            let DeckEvent::Action { action, .. } = event else {
+                continue;
+            };
+            match action {
+                deckpad_core::deck::DeckAction::PlaySound {
+                    sound_id,
+                    routing,
+                } => {
+                    if let Some(position) =
+                        self.sounds.iter().position(|sound| sound.id == sound_id)
+                    {
+                        self.start_playback_at(position, routing);
+                    }
+                }
+                deckpad_core::deck::DeckAction::StopAll => self.stop_playback(),
+                deckpad_core::deck::DeckAction::TogglePause => {
+                    self.toggle_pause();
+                }
+                deckpad_core::deck::DeckAction::ToggleMicMute => {
+                    let muted = !self.mic_muted;
+                    self.set_mic_muted(muted);
+                }
+                deckpad_core::deck::DeckAction::SetRouting(target) => {
+                    self.routing = target;
+                    self.sync_ptt();
+                }
+                deckpad_core::deck::DeckAction::SelectCategory(category_id) => {
+                    if let Some(position) = self
+                        .categories
+                        .iter()
+                        .position(|category| category.id == category_id)
+                    {
+                        self.selected_category = position as i32 + 2;
+                    }
+                }
+                deckpad_core::deck::DeckAction::AdjustVolume { delta_db } => {
+                    self.set_master_volume_db(self.master_volume_db + delta_db);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn next_random(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = if x == 0 { 0x9E37_79B9_7F4A_7C15 } else { x };
+        x
+    }
+}
+
+fn apply_sound_edit(clip: &mut SoundClip, edit: &SoundEdit) {
+    if let Some(target_db) = edit.normalize_target_db
+        && target_db.is_finite()
+    {
+        let peak = clip
+            .samples
+            .iter()
+            .fold(0.0_f32, |max, &sample| max.max(sample.abs()));
+        if peak.is_finite() && peak > 0.0 {
+            // normalize_target_db is the clip editor's target peak level in dBFS.
+            let gain = db_to_linear(target_db) / peak;
+            let gains = vec![gain; usize::from(clip.channels.max(1))];
+            apply_gain(&mut clip.samples, clip.channels, &gains);
+        }
+    }
+    let envelope = Envelope::from_edit(
+        edit,
+        clip.frames(),
+        clip.sample_rate,
+        FadeCurve::Linear,
+    );
+    envelope.process(&mut clip.samples, clip.channels, 0);
+    if edit.gain_db != 0.0 && edit.gain_db.is_finite() {
+        let gain = db_to_linear(edit.gain_db);
+        let gains = vec![gain; usize::from(clip.channels.max(1))];
+        apply_gain(&mut clip.samples, clip.channels, &gains);
+    }
+}
+
+fn db_to_volume_percent(db: f32) -> u8 {
+    ((db_to_linear(db) * 100.0).round() as i32).clamp(0, 100) as u8
+}
+
+fn seed_rng() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    nanos ^ (u64::from(std::process::id()) << 32) | 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ptt::PttEvent;
+    use deckpad_core::config::AppConfig;
+
+    fn sound_with_hotkey(index: u32, title: &str, hotkey: Option<&str>) -> SoundEntry {
+        SoundEntry {
+            hotkey: hotkey.map(str::to_string),
+            ..sound(index, title, None)
+        }
+    }
+
+    fn sound(index: u32, title: &str, category: Option<CategoryId>) -> SoundEntry {
+        SoundEntry {
+            id: SoundId::new(),
+            index,
+            title: title.to_string(),
+            path: PathBuf::from(format!(r"C:\Sounds\{title}.wav")),
+            duration_ms: Some(65_000),
+            hotkey: None,
+            category_id: category,
+            edit: SoundEdit::default(),
+        }
+    }
+
+    #[test]
+    fn master_volume_converts_between_percent_and_db() {
+        let mut state = DaemonState::default();
+        assert_eq!(state.master_volume, 100);
+        assert!((state.master_volume_db).abs() < 1e-6);
+
+        state.set_master_volume_percent(50);
+        assert_eq!(state.master_volume, 50);
+        assert!((state.master_volume_db + 6.0206).abs() < 1e-3);
+
+        state.set_master_volume_percent(0);
+        assert_eq!(state.master_volume, 0);
+        assert_eq!(state.master_volume_db, -120.0);
+
+        state.set_master_volume_db(0.0);
+        assert_eq!(state.master_volume, 100);
+        state.set_master_volume_db(-120.0);
+        assert_eq!(state.master_volume, 0);
+    }
+
+    #[test]
+    fn playback_lifecycle_transitions() {
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "a", None), sound(2, "b", None)],
+            Vec::new(),
+        );
+
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+        assert!(!state.toggle_pause());
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+
+        assert!(state.play_sound_index(2, Some(RoutingTarget::MicOnly)));
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert_eq!(state.playback.active_sound_index, Some(2));
+        assert_eq!(state.playback.duration_ms, 65_000);
+        assert_eq!(state.routing, RoutingTarget::MicOnly);
+
+        state.seek_to_ms(5_000);
+        assert_eq!(state.playback.position_ms, 5_000);
+        state.jump_by_ms(-2_000);
+        assert_eq!(state.playback.position_ms, 3_000);
+        state.seek_to_ms(100_000);
+        assert_eq!(state.playback.position_ms, 65_000);
+        state.seek_to_ms(-10);
+        assert_eq!(state.playback.position_ms, 0);
+
+        assert!(state.toggle_pause());
+        assert_eq!(state.playback.status, PlayStatus::Paused);
+        assert!(state.toggle_pause());
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+
+        state.playback.status = PlayStatus::Seeking;
+        assert!(state.toggle_pause());
+        assert_eq!(state.playback.status, PlayStatus::Paused);
+
+        state.stop_playback();
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+        assert_eq!(state.playback.active_sound_index, None);
+        assert_eq!(state.playback.position_ms, 0);
+    }
+
+    #[test]
+    fn category_library_add_remove_and_sound_insert() {
+        let mut state = DaemonState::default();
+        let cat_id = CategoryId::new();
+        state.categories.push(Category {
+            id: cat_id,
+            name: "Cat".into(),
+            parent_id: None,
+        });
+
+        assert_eq!(
+            state.resolve_category(1),
+            Some(ResolvedCategory::AllSounds)
+        );
+        assert!(matches!(
+            state.resolve_category(2),
+            Some(ResolvedCategory::Normal { index: 2, .. })
+        ));
+        assert_eq!(
+            state.add_category("x".into(), 1),
+            Err(AddCategoryError::AllSounds)
+        );
+        let child_index = state.add_category("Child".into(), 2).unwrap();
+        assert_eq!(child_index, 3);
+        assert!(matches!(
+            state.resolve_category(3),
+            Some(ResolvedCategory::Normal { .. })
+        ));
+
+        let mut state = DaemonState::default();
+        let id = CategoryId::new();
+        state.categories.push(Category {
+            id,
+            name: "Cat".into(),
+            parent_id: None,
+        });
+        state
+            .insert_sound(PathBuf::from("one.wav"), 1, None)
+            .unwrap();
+        state
+            .insert_sound(PathBuf::from("two.wav"), 2, None)
+            .unwrap();
+        state
+            .insert_sound(PathBuf::from("three.wav"), 2, Some(1))
+            .unwrap();
+
+        let indices: Vec<u32> = state.sounds.iter().map(|s| s.index).collect();
+        assert_eq!(indices, vec![1, 2, 3]);
+        assert_eq!(state.sounds[0].title, "one");
+        assert_eq!(state.sounds[1].title, "three");
+        assert_eq!(state.sounds[1].category_id, Some(id));
+        assert_eq!(state.sounds[2].title, "two");
+
+        state.select_sound_index(1);
+        assert_eq!(state.selected_sound_index, Some(1));
+        assert!(state.remove_selected_sound().is_some());
+        assert_eq!(state.sounds.len(), 2);
+
+        assert_eq!(state.remove_category(1), Err(RemoveCategoryError::AllSounds));
+        assert_eq!(
+            state.remove_category(99),
+            Err(RemoveCategoryError::NotFound)
+        );
+        state.remove_category(2).unwrap();
+        assert!(state.categories.is_empty());
+        assert_eq!(state.sounds[0].category_id, None);
+        assert_eq!(state.selected_category, 1);
+    }
+
+    #[test]
+    fn random_and_relative_playback_work() {
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "a", None), sound(2, "b", None), sound(3, "c", None)],
+            Vec::new(),
+        );
+        assert_eq!(state.play_random(None, None), Ok(()));
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert!(state.playback.active_sound_index.is_some());
+
+        state.play_sound_index(1, None);
+        state.play_relative(1);
+        assert_eq!(state.playback.active_sound_index, Some(2));
+        state.play_relative(-1);
+        assert_eq!(state.playback.active_sound_index, Some(1));
+        state.play_previously_played();
+        assert_eq!(state.playback.active_sound_index, Some(2));
+
+        assert_eq!(
+            state.play_random(Some(99), None),
+            Err(PlayError::CategoryNotFound)
+        );
+        assert_eq!(
+            state.play_from_category(2, 1, None),
+            Err(PlayError::CategoryNotFound)
+        );
+        assert_eq!(
+            state.play_from_category(1, 9, None),
+            Err(PlayError::OutOfRange)
+        );
+    }
+
+    #[test]
+    fn empty_library_random_returns_empty_error() {
+        let mut state = DaemonState::default();
+        assert_eq!(state.play_random(None, None), Err(PlayError::Empty));
+        assert!(!state.play_sound_index(1, None));
+    }
+
+    #[test]
+    fn ptt_key_from_config_is_parsed() {
+        let mut config = AppConfig::default();
+        assert_eq!(DaemonState::new(config.clone()).ptt.key(), None);
+        config.hotkeys.ptt_key = Some("F13".to_string());
+        let state = DaemonState::new(config);
+        assert_eq!(state.ptt.key(), Some(0x7C));
+        assert_eq!(state.ptt.mode(), PttMode::PressAndHold);
+        assert!(!state.ptt.is_held());
+    }
+
+    #[test]
+    fn ptt_engagement_follows_mic_routed_playback() {
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "a", None), sound(2, "b", None)],
+            Vec::new(),
+        );
+        let driver = MockPttDriver::new();
+        let log = driver.clone();
+        state.ptt = PttController::with_key(Box::new(driver), 0x76, PttMode::PressAndHold);
+
+        // Speakers-only playback never engages PTT.
+        assert!(state.play_sound_index(1, Some(RoutingTarget::SpeakersOnly)));
+        assert!(log.events().is_empty());
+        assert!(!state.ptt.is_held());
+
+        // Mic-routed playback presses PTT once and keeps it held across mic replays.
+        assert!(state.play_sound_index(1, Some(RoutingTarget::MicOnly)));
+        assert!(state.ptt.is_held());
+        assert!(state.play_sound_index(2, Some(RoutingTarget::MicAndSpeakers)));
+        assert_eq!(log.events(), vec![PttEvent::KeyDown(0x76)]);
+
+        // Switching to speakers-only releases PTT.
+        assert!(state.play_sound_index(2, Some(RoutingTarget::SpeakersOnly)));
+        assert!(!state.ptt.is_held());
+        assert_eq!(
+            log.events(),
+            vec![PttEvent::KeyDown(0x76), PttEvent::KeyUp(0x76)]
+        );
+
+        // Stopping releases an engaged PTT key.
+        assert!(state.play_sound_index(1, Some(RoutingTarget::MicAndSpeakers)));
+        state.stop_playback();
+        assert!(!state.ptt.is_held());
+        assert_eq!(
+            log.events(),
+            vec![
+                PttEvent::KeyDown(0x76),
+                PttEvent::KeyUp(0x76),
+                PttEvent::KeyDown(0x76),
+                PttEvent::KeyUp(0x76),
+            ]
+        );
+
+        // Dropping the daemon while PTT is held releases the key.
+        assert!(state.play_sound_index(1, Some(RoutingTarget::MicOnly)));
+        drop(state);
+        let events = log.events();
+        assert_eq!(events.last(), Some(&PttEvent::KeyUp(0x76)));
+    }
+
+    #[test]
+    fn hotkey_trigger_dispatches_and_toggles_active_sound() {
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![
+                sound_with_hotkey(1, "a", Some("Ctrl+Shift+F1")),
+                sound_with_hotkey(2, "b", Some("F2")),
+                sound(3, "c", None),
+            ],
+            Vec::new(),
+        );
+        let driver = MockPttDriver::new();
+        let log = driver.clone();
+        state.ptt = PttController::with_key(Box::new(driver), 0x76, PttMode::PressAndHold);
+
+        let f1 = HotkeyBinding::parse("Ctrl+Shift+F1").unwrap();
+        let f2 = HotkeyBinding::parse("F2").unwrap();
+        let unbound = HotkeyBinding::parse("F4").unwrap();
+
+        assert!(!state.trigger_hotkey(unbound));
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+
+        // Triggering a hotkey starts its sound (default routing hits the mic) and engages PTT.
+        assert!(state.trigger_hotkey(f1));
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert_eq!(state.playback.active_sound_index, Some(1));
+        assert_eq!(log.events(), vec![PttEvent::KeyDown(0x76)]);
+
+        // Pressing the active sound's hotkey again stops playback and releases PTT.
+        assert!(state.trigger_hotkey(f1));
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+        assert_eq!(
+            log.events(),
+            vec![PttEvent::KeyDown(0x76), PttEvent::KeyUp(0x76)]
+        );
+
+        // Another bound hotkey replaces the active sound.
+        assert!(state.trigger_hotkey(f1));
+        assert!(state.trigger_hotkey(f2));
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert_eq!(state.playback.active_sound_index, Some(2));
+
+        // With auto_stop_by_hotkey off, pressing the active hotkey replays instead of stopping.
+        state.hotkeys.set_auto_stop_by_hotkey(false);
+        assert!(state.trigger_hotkey(f2));
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert_eq!(state.playback.active_sound_index, Some(2));
+        state.hotkeys.set_auto_stop_by_hotkey(true);
+
+        // Disabled global hotkeys are ignored.
+        state.config.hotkeys.global_hotkeys_enabled = false;
+        assert!(!state.trigger_hotkey(f2));
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        state.config.hotkeys.global_hotkeys_enabled = true;
+
+        // Removing a sound drops its binding; remaining bindings keep working.
+        state.select_sound_index(0);
+        assert!(state.remove_selected_sound().is_some());
+        assert!(!state.trigger_hotkey(f1));
+        assert!(state.trigger_hotkey(f2));
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+    }
+}

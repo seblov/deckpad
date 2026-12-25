@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [lib]
-# Becomes `cdylib` + `rlib` when Windows COM exports (`DllGetClassObject`, etc.) are added in Phase 2.
-crate-type = ["rlib"]
+# `cdylib` exports the Windows COM entry points (`DllGetClassObject`, etc.); `rlib` keeps tests/in-crate use.
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]

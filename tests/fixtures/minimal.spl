@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Soundlist>
+  <Sound hash="305419896-65536-42" url="C:\DeckpadFixtures\beep.wav" artist="" title="Beep" duration="0:01" addedOn="2026-01-15"/>
+  <Categories>
+    <Category type="1" icon="stock_icon_cat_list" hidden="true"/>
+    <Category name="My Sounds" icon="stock_icon_cat_home">
+      <Sound id="0"/>
+    </Category>
+  </Categories>
+  <Hotbar>
+    <HotbarPage/>
+  </Hotbar>
+</Soundlist>

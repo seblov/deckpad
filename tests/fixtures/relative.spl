@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Soundlist rel="C:\DeckpadFixtures\Sounds\">
+  <Sound hash="305419896-65536-201" url="beep.wav" artist="" title="Beep" duration="0:01" addedOn="2026-03-01"/>
+  <Sound hash="305419896-65536-202" url="boop.wav" artist="Deckpad" title="Boop" duration="0:02" addedOn="2026-03-02" keyModifiers="2" key="66"/>
+  <Categories>
+    <Category type="1" icon="stock_icon_cat_list" hidden="true"/>
+    <Category name="My Sounds" icon="stock_icon_cat_home">
+      <Sound id="0"/>
+      <Sound id="1"/>
+    </Category>
+  </Categories>
+  <Hotbar>
+    <HotbarPage>
+      <HotbarItem id="0" soundId="1"/>
+    </HotbarPage>
+  </Hotbar>
+</Soundlist>

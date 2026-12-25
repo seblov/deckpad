@@ -10,3 +10,4 @@ anyhow.workspace = true
 clap.workspace = true
 deckpad-core.workspace = true
 serde_json.workspace = true
+uuid.workspace = true

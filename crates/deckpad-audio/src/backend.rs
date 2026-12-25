@@ -8,6 +8,8 @@ pub enum AudioError {
     DeviceNotFound(String),
     #[error("backend error: {0}")]
     Backend(String),
+    #[error("decode error: {0}")]
+    Decode(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +82,11 @@ impl AudioBackend for StubBackend {
     }
 }
 
-/// Returns the default platform audio backend.
+/// Returns the default platform audio backend, preferring CPAL when an OS audio host is available.
 pub fn default_backend() -> Box<dyn AudioBackend> {
-    Box::new(StubBackend::default())
+    if <cpal::Host as cpal::traits::HostTrait>::is_available() {
+        Box::new(crate::cpal_backend::CpalBackend::new())
+    } else {
+        Box::new(StubBackend::default())
+    }
 }

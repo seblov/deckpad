@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Soundlist url="C:\DeckpadFixtures\downloaded.spl" saved="1">
+  <Sound hash="305419896-65536-301" url="C:\DeckpadFixtures\downloaded.wav" artist="Deckpad" title="Downloaded" duration="0:03" addedOn="2026-03-10"/>
+  <Categories>
+    <Category type="1" icon="stock_icon_cat_list" hidden="true"/>
+    <Category name="My Sounds" icon="stock_icon_cat_home">
+      <Sound id="0"/>
+    </Category>
+  </Categories>
+  <Hotbar>
+    <HotbarPage/>
+  </Hotbar>
+</Soundlist>
