@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>DeckPad — Play Sound</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #2d2d2d; color: #d8d8d8; margin: 12px; font-size: 12px; }
+    .row { margin-bottom: 10px; }
+    label { display: block; margin-bottom: 4px; color: #aaa; }
+    input, select { width: 100%; box-sizing: border-box; padding: 6px 8px; background: #3b3b3b; color: #fff; border: 1px solid #555; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <label for="soundIndex">Sound Index (1-based)</label>
+    <input id="soundIndex" type="number" min="1" value="1" />
+  </div>
+  <div class="row">
+    <label for="routing">Audio Routing</label>
+    <select id="routing">
+      <option value="default">DeckPad Default</option>
+      <option value="MicAndSpeakers">Mic + Speakers</option>
+      <option value="MicOnly">Mic Only</option>
+      <option value="SpeakersOnly">Speakers Only</option>
+    </select>
+  </div>
+  <script>
+    let ws = null;
+    let uuid = "";
+    function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, inActionInfo) {
+      uuid = inUUID;
+      const actionInfo = JSON.parse(inActionInfo);
+      const settings = (actionInfo.payload && actionInfo.payload.settings) || {};
+      document.getElementById("soundIndex").value = settings.soundIndex || 1;
+      document.getElementById("routing").value = settings.routing || "default";
+      ws = new WebSocket("ws://127.0.0.1:" + inPort);
+      ws.onopen = () => ws.send(JSON.stringify({ event: inRegisterEvent, uuid }));
+    }
+    function save() {
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({
+        event: "setSettings",
+        context: uuid,
+        payload: {
+          soundIndex: Number(document.getElementById("soundIndex").value) || 1,
+          routing: document.getElementById("routing").value
+        }
+      }));
+    }
+    document.getElementById("soundIndex").addEventListener("change", save);
+    document.getElementById("routing").addEventListener("change", save);
+  </script>
+</body>
+</html>

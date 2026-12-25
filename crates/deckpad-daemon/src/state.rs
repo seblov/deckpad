@@ -966,43 +966,83 @@ impl DaemonState {
             let DeckEvent::Action { action, .. } = event else {
                 continue;
             };
-            match action {
-                deckpad_core::deck::DeckAction::PlaySound {
-                    sound_id,
-                    routing,
-                } => {
-                    if let Some(position) =
-                        self.sounds.iter().position(|sound| sound.id == sound_id)
-                    {
-                        self.start_playback_at(position, routing);
-                    }
+            self.execute_deck_action(action);
+        }
+    }
+
+    fn execute_deck_action(&mut self, action: deckpad_core::deck::DeckAction) {
+        use deckpad_core::deck::DeckAction;
+        match action {
+            DeckAction::PlaySound { sound_id, routing } => {
+                if let Some(position) = self.sounds.iter().position(|sound| sound.id == sound_id) {
+                    self.start_playback_at(position, routing);
                 }
-                deckpad_core::deck::DeckAction::StopAll => self.stop_playback(),
-                deckpad_core::deck::DeckAction::TogglePause => {
-                    self.toggle_pause();
-                }
-                deckpad_core::deck::DeckAction::ToggleMicMute => {
-                    let muted = !self.mic_muted;
-                    self.set_mic_muted(muted);
-                }
-                deckpad_core::deck::DeckAction::SetRouting(target) => {
-                    self.routing = target;
-                    self.sync_ptt();
-                }
-                deckpad_core::deck::DeckAction::SelectCategory(category_id) => {
-                    if let Some(position) = self
-                        .categories
-                        .iter()
-                        .position(|category| category.id == category_id)
-                    {
-                        self.selected_category = position as i32 + 2;
-                    }
-                }
-                deckpad_core::deck::DeckAction::AdjustVolume { delta_db } => {
-                    self.set_master_volume_db(self.master_volume_db + delta_db);
-                }
-                _ => {}
             }
+            DeckAction::StopAll => self.stop_playback(),
+            DeckAction::TogglePause => {
+                self.toggle_pause();
+            }
+            DeckAction::ToggleMicMute => {
+                let muted = !self.mic_muted;
+                self.set_mic_muted(muted);
+            }
+            DeckAction::SetRouting(target) => {
+                self.routing = target;
+                self.sync_ptt();
+            }
+            DeckAction::SelectCategory(category_id) => {
+                if let Some(position) = self
+                    .categories
+                    .iter()
+                    .position(|category| category.id == category_id)
+                {
+                    self.selected_category = position as i32 + 2;
+                }
+            }
+            DeckAction::AdjustVolume { delta_db } => {
+                self.set_master_volume_db(self.master_volume_db + delta_db);
+            }
+            DeckAction::SendHotkey { chord } => {
+                if let Err(err) = crate::actions_exec::send_hotkey(&chord) {
+                    tracing::warn!(chord = %chord, error = %err, "hotkey action failed");
+                }
+            }
+            DeckAction::RunCommand { program, args } => {
+                if let Err(err) = crate::actions_exec::run_command(&program, &args) {
+                    tracing::warn!(program = %program, error = %err, "run command action failed");
+                }
+            }
+            DeckAction::OpenUrl { url } => {
+                if let Err(err) = crate::actions_exec::open_url(&url) {
+                    tracing::warn!(url = %url, error = %err, "open URL action failed");
+                }
+            }
+            DeckAction::TypeText { text, press_enter } => {
+                if let Err(err) = crate::actions_exec::type_text(&text, press_enter) {
+                    tracing::warn!(error = %err, "type text action failed");
+                }
+            }
+            DeckAction::MediaControl(key) => {
+                if let Err(err) = crate::actions_exec::send_media_key(key) {
+                    tracing::warn!(key = ?key, error = %err, "media key action failed");
+                }
+            }
+            DeckAction::Delay { millis } => {
+                std::thread::sleep(std::time::Duration::from_millis(millis.min(10_000)));
+            }
+            DeckAction::MultiAction { actions } => {
+                for step in actions {
+                    self.execute_deck_action(step);
+                }
+            }
+            DeckAction::PluginAction { uuid, name, .. } => {
+                tracing::info!(
+                    uuid = %uuid,
+                    name = %name,
+                    "preserved third-party Elgato plugin action pressed (run via Elgato Stream Deck software to execute)"
+                );
+            }
+            _ => {}
         }
     }
 

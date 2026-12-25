@@ -124,12 +124,13 @@ jobs:
       - name: Build Linux release binaries
         run: |
           cargo build --release -p deckpad-gui -p deckpad-daemon -p deckpad-cli
-      - name: Package .deb, .rpm, and .AppImage
+      - name: Package .deb, .rpm, .AppImage, and Elgato .streamDeckPlugin
         run: |
-          chmod +x packaging/linux/*.sh
+          chmod +x packaging/linux/*.sh packaging/elgato/*.sh
           ./packaging/linux/build-deb.sh "${{ needs.prepare.outputs.version }}"
           ./packaging/linux/build-rpm.sh "${{ needs.prepare.outputs.version }}"
           ./packaging/linux/build-appimage.sh "${{ needs.prepare.outputs.version }}"
+          ./packaging/elgato/build-plugin.sh "${{ needs.prepare.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64
@@ -137,6 +138,7 @@ jobs:
             dist/deckpad-*-linux-*.deb
             dist/deckpad-*-linux-*.rpm
             dist/deckpad-*-linux-*.AppImage
+            dist/deckpad-*-elgato.streamDeckPlugin
 
   build-macos-arm64:
     needs: prepare

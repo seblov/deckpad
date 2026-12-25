@@ -1,0 +1,95 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "Name": "DeckPad",
+  "Version": "0.2.0.0",
+  "Author": "DeckPad Developers",
+  "Description": "Control DeckPad soundboard playback, mic mute, and volume directly from Elgato Stream Deck without leaving Elgato's software.",
+  "Category": "DeckPad",
+  "CategoryIcon": "imgs/plugin-icon",
+  "Icon": "imgs/plugin-icon",
+  "URL": "https://github.com/seblov/deckpad",
+  "CodePath": "bin/plugin.js",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.5"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    },
+    {
+      "Platform": "mac",
+      "MinimumVersion": "13"
+    }
+  ],
+  "Nodejs": {
+    "Version": "20",
+    "Debug": "disabled"
+  },
+  "UUID": "dev.seblov.deckpad",
+  "Actions": [
+    {
+      "UUID": "dev.seblov.deckpad.play-sound",
+      "Name": "Play Sound",
+      "Tooltip": "Play a sound in DeckPad by its 1-based index",
+      "Icon": "imgs/action-play",
+      "PropertyInspectorPath": "ui/play-sound.html",
+      "States": [
+        {
+          "Image": "imgs/action-play",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "dev.seblov.deckpad.stop-all",
+      "Name": "Stop All Sounds",
+      "Tooltip": "Stop all currently playing sounds in DeckPad",
+      "Icon": "imgs/action-stop",
+      "States": [
+        {
+          "Image": "imgs/action-stop",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "dev.seblov.deckpad.toggle-pause",
+      "Name": "Toggle Pause",
+      "Tooltip": "Pause or resume DeckPad sound playback",
+      "Icon": "imgs/action-pause",
+      "States": [
+        {
+          "Image": "imgs/action-pause",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "dev.seblov.deckpad.toggle-mic-mute",
+      "Name": "Toggle Mic Mute",
+      "Tooltip": "Mute or unmute your microphone in DeckPad",
+      "Icon": "imgs/action-mic",
+      "States": [
+        {
+          "Image": "imgs/action-mic",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "dev.seblov.deckpad.adjust-volume",
+      "Name": "Adjust Volume",
+      "Tooltip": "Increase or decrease DeckPad master volume in dB",
+      "Icon": "imgs/action-volume",
+      "PropertyInspectorPath": "ui/adjust-volume.html",
+      "States": [
+        {
+          "Image": "imgs/action-volume",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    }
+  ]
+}

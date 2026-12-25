@@ -84,8 +84,29 @@ pub enum DeckAction {
         program: String,
         args: Vec<String>,
     },
+    OpenUrl {
+        url: String,
+    },
+    TypeText {
+        text: String,
+        #[serde(default)]
+        press_enter: bool,
+    },
+    Delay {
+        millis: u64,
+    },
+    MultiAction {
+        actions: Vec<DeckAction>,
+    },
     MediaControl(MediaKey),
     Obs(ObsAction),
+    /// Preserves any third-party Elgato Stream Deck plugin action across profile import/export.
+    PluginAction {
+        uuid: String,
+        name: String,
+        #[serde(default)]
+        settings: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

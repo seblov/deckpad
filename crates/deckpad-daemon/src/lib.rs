@@ -1,6 +1,7 @@
 //! Headless DeckPad daemon runtime: shared state, native IPC, and Soundpad
 //! Remote Control compatibility.
 
+pub mod actions_exec;
 pub mod deck_hw;
 pub mod hotkeys;
 pub mod ipc_server;

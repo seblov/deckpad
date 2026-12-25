@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>DeckPad — Adjust Volume</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #2d2d2d; color: #d8d8d8; margin: 12px; font-size: 12px; }
+    .row { margin-bottom: 10px; }
+    label { display: block; margin-bottom: 4px; color: #aaa; }
+    input { width: 100%; box-sizing: border-box; padding: 6px 8px; background: #3b3b3b; color: #fff; border: 1px solid #555; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <label for="deltaDb">Volume Change (dB, e.g. -3 or +3)</label>
+    <input id="deltaDb" type="number" step="0.5" value="-3" />
+  </div>
+  <script>
+    let ws = null;
+    let uuid = "";
+    function connectElgatoStreamDeckSocket(inPort, inUUID, inRegisterEvent, inInfo, inActionInfo) {
+      uuid = inUUID;
+      const actionInfo = JSON.parse(inActionInfo);
+      const settings = (actionInfo.payload && actionInfo.payload.settings) || {};
+      document.getElementById("deltaDb").value = settings.deltaDb ?? -3;
+      ws = new WebSocket("ws://127.0.0.1:" + inPort);
+      ws.onopen = () => ws.send(JSON.stringify({ event: inRegisterEvent, uuid }));
+    }
+    document.getElementById("deltaDb").addEventListener("change", () => {
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({
+        event: "setSettings",
+        context: uuid,
+        payload: { deltaDb: Number(document.getElementById("deltaDb").value) || 0 }
+      }));
+    });
+  </script>
+</body>
+</html>

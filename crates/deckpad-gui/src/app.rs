@@ -7,6 +7,9 @@ use crate::theme;
 use deckpad_audio::AudioBackend;
 use deckpad_core::config::{AppConfig, RuntimeMode, default_config_path};
 use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
+use deckpad_core::elgato_profile::{
+    default_elgato_profiles_dir, export_sd_profile, import_sd_profile,
+};
 use deckpad_core::ipc::{
     DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, PhysicalDeckInfo,
 };
@@ -185,10 +188,33 @@ pub fn action_summary(action: &DeckAction) -> String {
         DeckAction::SwitchPage { page_index } => format!("Switch Page {}", page_index + 1),
         DeckAction::OpenFolder { .. } => "Open Folder".into(),
         DeckAction::NavigateBack => "Back".into(),
-        DeckAction::SendHotkey { chord } => format!("Hotkey {chord}"),
-        DeckAction::RunCommand { program, .. } => format!("Run {program}"),
+        DeckAction::SendHotkey { chord } => {
+            if chord.is_empty() {
+                "Hotkey".into()
+            } else {
+                format!("Hotkey {chord}")
+            }
+        }
+        DeckAction::RunCommand { program, .. } => {
+            if program.is_empty() {
+                "Open App / Command".into()
+            } else {
+                format!("Run {program}")
+            }
+        }
+        DeckAction::OpenUrl { url } => {
+            if url.is_empty() {
+                "Open Website".into()
+            } else {
+                format!("Open {url}")
+            }
+        }
+        DeckAction::TypeText { .. } => "Type Text".into(),
+        DeckAction::Delay { millis } => format!("Delay {millis} ms"),
+        DeckAction::MultiAction { actions } => format!("Multi-Action ({})", actions.len()),
         DeckAction::MediaControl(key) => format!("Media {key:?}"),
         DeckAction::Obs(_) => "OBS Action".into(),
+        DeckAction::PluginAction { name, .. } => format!("Elgato Plugin: {name}"),
     }
 }
 
@@ -1772,6 +1798,75 @@ impl DeckPadApp {
         }
     }
 
+    /// Import an Elgato `.sdProfile` folder from disk into DeckPad's deck grid.
+    pub fn import_elgato_profile_from_path(&mut self, path: &Path) -> Result<usize, String> {
+        let profile = import_sd_profile(path).map_err(|err| err.to_string())?;
+        let key_count: usize = profile.pages.iter().map(|p| p.keys.len()).sum();
+        let page_count = profile.pages.len();
+        let profile_name = profile.name.clone();
+        self.deck_model = match profile.device_kind {
+            DeckDeviceKind::ElgatoMini => DeckModel::Mini,
+            DeckDeviceKind::ElgatoXl => DeckModel::Xl,
+            DeckDeviceKind::ElgatoPlus => DeckModel::Plus,
+            DeckDeviceKind::ElgatoNeo => DeckModel::Neo,
+            _ => DeckModel::Mk2,
+        };
+        let kind = self.deck_model.device_kind();
+        let mut deck = DeckManager::new();
+        deck.register_deck(
+            ConnectedDeck {
+                id: VIRTUAL_DECK_ID.into(),
+                serial: None,
+                kind,
+                active_page: 0,
+            },
+            profile,
+        );
+        self.deck = deck;
+        self.selected_physical_deck = None;
+        self.selected_key = None;
+        self.inspector_synced = None;
+        self.notice = format!(
+            "Imported Elgato profile '{profile_name}' ({page_count} page(s), {key_count} key(s))"
+        );
+        Ok(key_count)
+    }
+
+    /// Open a folder picker to import an Elgato `.sdProfile` directory.
+    pub fn import_elgato_profile_dialog(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Select Elgato .sdProfile folder");
+        if let Some(dir) = default_elgato_profiles_dir().filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_folder() {
+            if let Err(err) = self.import_elgato_profile_from_path(&path) {
+                self.notice = format!("Elgato profile import failed: {err}");
+            }
+        }
+    }
+
+    /// Open a folder picker to export the current DeckPad profile as an Elgato `.sdProfile`.
+    pub fn export_elgato_profile_dialog(&mut self) {
+        let Some(profile) = self.deck.profile(VIRTUAL_DECK_ID).cloned() else {
+            self.notice = "No active deck profile to export.".into();
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new().set_title("Choose destination folder for .sdProfile");
+        if let Some(dir) = default_elgato_profiles_dir().filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(dest) = dialog.pick_folder() {
+            match export_sd_profile(&profile, &dest) {
+                Ok(out) => {
+                    self.notice = format!("Exported Elgato profile to {}", out.display());
+                }
+                Err(err) => {
+                    self.notice = format!("Elgato profile export failed: {err}");
+                }
+            }
+        }
+    }
+
     /// Execute a resolved deck action against local state and (when connected) the daemon.
     pub fn execute_action(&mut self, action: DeckAction) {
         match action {
@@ -1804,14 +1899,54 @@ impl DeckPadApp {
                     Err(err) => self.notice = err.to_string(),
                 }
             }
+            DeckAction::OpenUrl { url } => {
+                if url.trim().is_empty() {
+                    self.notice = "Set a URL in the Key Inspector first.".into();
+                } else {
+                    let _ = webbrowser::open(url.trim());
+                    self.notice = format!("Opened {url}");
+                }
+            }
+            DeckAction::RunCommand { program, args } => {
+                if program.trim().is_empty() {
+                    self.notice = "Set a program path in the Key Inspector first.".into();
+                } else {
+                    match Command::new(program.trim())
+                        .args(&args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(_) => self.notice = format!("Launched {program}"),
+                        Err(err) => self.notice = format!("Could not launch {program}: {err}"),
+                    }
+                }
+            }
             DeckAction::SendHotkey { chord } => {
-                self.notice = format!("Hotkey action not wired in GUI yet: {chord}");
+                self.notice = format!("Hotkey '{chord}' runs on hardware/daemon trigger.");
             }
-            DeckAction::RunCommand { program, .. } => {
-                self.notice = format!("Shell action not wired in GUI yet: {program}");
+            DeckAction::TypeText { text, .. } => {
+                self.notice = format!("Type Text ('{}') runs on hardware/daemon trigger.", truncate_label(&text, 20));
             }
-            DeckAction::MediaControl(_) | DeckAction::Obs(_) => {
-                self.notice = "Action not available in the standalone GUI".into();
+            DeckAction::Delay { millis } => {
+                self.notice = format!("Delay {millis} ms");
+            }
+            DeckAction::MultiAction { actions } => {
+                for step in actions {
+                    self.execute_action(step);
+                }
+            }
+            DeckAction::MediaControl(key) => {
+                self.notice = format!("Media key ({key:?}) runs on hardware/daemon trigger.");
+            }
+            DeckAction::Obs(_) => {
+                self.notice = "OBS WebSocket action configured.".into();
+            }
+            DeckAction::PluginAction { name, uuid, .. } => {
+                self.notice = format!(
+                    "Preserved Elgato plugin key '{name}' ({uuid}) — runs in Elgato Stream Deck software."
+                );
             }
         }
     }

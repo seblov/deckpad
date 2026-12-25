@@ -7,7 +7,7 @@ use crate::app::{
     truncate_label, wrap_label,
 };
 use crate::theme::{self, ButtonKind, colors};
-use deckpad_core::deck::DeckAction;
+use deckpad_core::deck::{DeckAction, MediaKey};
 use deckpad_core::ipc::PhysicalDeckInfo;
 use deckpad_core::sound::RoutingTarget;
 use eframe::egui::{
@@ -122,6 +122,12 @@ impl DeckPadApp {
                 });
             if theme::button(ui, "Scan USB", ButtonKind::Secondary, true).clicked() {
                 self.refresh_physical_decks();
+            }
+            if theme::button(ui, "Import Elgato Profile", ButtonKind::Secondary, true).clicked() {
+                self.import_elgato_profile_dialog();
+            }
+            if theme::button(ui, "Export .sdProfile", ButtonKind::Ghost, true).clicked() {
+                self.export_elgato_profile_dialog();
             }
         });
 
@@ -641,6 +647,76 @@ impl DeckPadApp {
                     if let Some(action) = action_dropdown(ui, key_index, current_action.as_ref()) {
                         self.set_key_action(key_index, action);
                     }
+                    if let Some(action) = self.selected_key_for_page(key_index).map(|key| key.action) {
+                        ui.add_space(8.0);
+                        let field_width = (ui.available_width() - 2.0).max(100.0);
+                        match action {
+                            DeckAction::SendHotkey { mut chord } => {
+                                field_label(ui, "Hotkey chord (e.g. Ctrl+Shift+M)");
+                                ui.add_space(4.0);
+                                if theme::text_input(ui, &mut chord, "Ctrl+Shift+M", field_width)
+                                    .changed()
+                                {
+                                    self.set_key_action(key_index, DeckAction::SendHotkey { chord });
+                                }
+                            }
+                            DeckAction::OpenUrl { mut url } => {
+                                field_label(ui, "Website URL");
+                                ui.add_space(4.0);
+                                if theme::text_input(ui, &mut url, "https://...", field_width)
+                                    .changed()
+                                {
+                                    self.set_key_action(key_index, DeckAction::OpenUrl { url });
+                                }
+                            }
+                            DeckAction::RunCommand { mut program, args } => {
+                                field_label(ui, "App or command path");
+                                ui.add_space(4.0);
+                                if theme::text_input(
+                                    ui,
+                                    &mut program,
+                                    "notepad.exe or /usr/bin/app",
+                                    field_width,
+                                )
+                                .changed()
+                                {
+                                    self.set_key_action(
+                                        key_index,
+                                        DeckAction::RunCommand { program, args },
+                                    );
+                                }
+                            }
+                            DeckAction::TypeText {
+                                mut text,
+                                mut press_enter,
+                            } => {
+                                field_label(ui, "Text to type");
+                                ui.add_space(4.0);
+                                let text_changed =
+                                    theme::text_input(ui, &mut text, "Hello world", field_width)
+                                        .changed();
+                                ui.add_space(4.0);
+                                let enter_changed =
+                                    theme::checkbox(ui, &mut press_enter, "Press Enter after typing")
+                                        .changed();
+                                if text_changed || enter_changed {
+                                    self.set_key_action(
+                                        key_index,
+                                        DeckAction::TypeText { text, press_enter },
+                                    );
+                                }
+                            }
+                            DeckAction::PluginAction { uuid, name, .. } => {
+                                secondary_text(
+                                    ui,
+                                    format!(
+                                        "Preserved Elgato plugin: {name} ({uuid}). Safe across .sdProfile export."
+                                    ),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     ui.add_space(12.0);
                     if theme::button(ui, "Bind Selected Sound", ButtonKind::Secondary, true)
                         .clicked()
@@ -693,7 +769,7 @@ fn action_dropdown(
         .map(action_summary)
         .unwrap_or_else(|| "Select action".into());
     let width = (ui.available_width() - 2.0).max(120.0);
-    let presets: [(&str, DeckAction); 10] = [
+    let presets: [(&str, DeckAction); 18] = [
         ("Stop All", DeckAction::StopAll),
         ("Toggle Pause", DeckAction::TogglePause),
         ("Toggle Mic Mute", DeckAction::ToggleMicMute),
@@ -711,6 +787,45 @@ fn action_dropdown(
         ),
         ("Volume -3 dB", DeckAction::AdjustVolume { delta_db: -3.0 }),
         ("Volume +3 dB", DeckAction::AdjustVolume { delta_db: 3.0 }),
+        (
+            "System: Hotkey / Macro",
+            DeckAction::SendHotkey {
+                chord: "Ctrl+Shift+M".into(),
+            },
+        ),
+        (
+            "System: Open Website",
+            DeckAction::OpenUrl {
+                url: "https://github.com/seblov/deckpad".into(),
+            },
+        ),
+        (
+            "System: Open App / Command",
+            DeckAction::RunCommand {
+                program: String::new(),
+                args: Vec::new(),
+            },
+        ),
+        (
+            "System: Type Text",
+            DeckAction::TypeText {
+                text: String::new(),
+                press_enter: false,
+            },
+        ),
+        (
+            "Media: Play / Pause",
+            DeckAction::MediaControl(MediaKey::PlayPause),
+        ),
+        (
+            "Media: Next Track",
+            DeckAction::MediaControl(MediaKey::NextTrack),
+        ),
+        (
+            "Media: Previous Track",
+            DeckAction::MediaControl(MediaKey::PrevTrack),
+        ),
+        ("Media: Mute", DeckAction::MediaControl(MediaKey::Mute)),
         ("Back", DeckAction::NavigateBack),
         (
             "Next Page",
