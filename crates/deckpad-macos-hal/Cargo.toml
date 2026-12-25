@@ -1,0 +1,12 @@
+[package]
+name = "deckpad-macos-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# Becomes `cdylib` packaged as a `.driver` bundle in `/Library/Audio/Plug-Ins/HAL/` in Phase 5.
+crate-type = ["rlib"]
+
+[dependencies]

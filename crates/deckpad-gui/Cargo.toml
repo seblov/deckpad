@@ -1,0 +1,12 @@
+[package]
+name = "deckpad-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+deckpad-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

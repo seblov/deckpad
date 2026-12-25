@@ -1,0 +1,45 @@
+# Rust / Cargo
+/target
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# Clean-room RE hygiene: NEVER commit proprietary binaries, installers, or raw dumps
+/re-inputs/
+/vendor/soundpad/
+*.exe
+*.dll
+*.sys
+*.msi
+*.dylib
+*.so
+*.driver/
+*.bin
+*.dmp
+*.idb
+*.i64
+*.ghidra/
+*.rzdb
+*.jdb2
+
+# Audio test assets (keep only tiny synthetic fixtures in tests/fixtures/)
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.opus
+*.m4a
+!tests/fixtures/*.wav
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Local config / runtime state
+/data/
+*.log
