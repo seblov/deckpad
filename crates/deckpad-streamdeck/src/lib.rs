@@ -7,6 +7,7 @@ pub mod device;
 pub mod hid_protocol;
 pub mod hidapi_transport;
 pub mod manager;
+pub mod plugin_host;
 pub mod renderer;
 pub mod transport;
 
@@ -21,6 +22,12 @@ pub use device::{
 pub use hid_protocol::{HardwareInputReport, InputReportDecoder};
 pub use hidapi_transport::{DiscoveredHidDeck, HidApiTransport, discover_elgato_devices};
 pub use manager::{ConnectedDeck, DeckManager};
+pub use plugin_host::{
+    DiscoveredPlugin, ELGATO_ENCRYPTED_MAGIC, PluginActionManifest, PluginDeviceInfo, PluginError,
+    PluginHost, PluginHostEvent, PluginManifest, PluginNodejsConfig, PluginStateManifest,
+    deckpad_user_plugin_dir, default_plugin_dirs, discover_plugins, install_plugin_bundle,
+    parse_plugin_manifest,
+};
 pub use renderer::{
     InfobarRenderer, InfobarState, KeyRenderer, PlaybackState, RgbaImage, TouchStripRenderer,
     TouchStripSegment,
