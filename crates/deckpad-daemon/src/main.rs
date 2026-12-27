@@ -5,9 +5,9 @@ use deckpad_core::config::{default_config_path, AppConfig};
 use deckpad_core::ipc::default_ipc_endpoint;
 use deckpad_core::library::{DeckStore, SoundLibrary};
 use deckpad_daemon::deck_hw::poll_physical_decks;
+use deckpad_daemon::global_hotkeys::GlobalHotkeyService;
 use deckpad_daemon::ipc_server::{serve_ipc, serve_remote_control};
-#[cfg(windows)]
-use deckpad_daemon::ptt::WindowsSendInputPttDriver;
+use deckpad_daemon::ptt::{default_ptt_driver, is_platform_ptt_supported};
 use deckpad_daemon::remote_control::default_remote_control_endpoint;
 use deckpad_daemon::state::DaemonState;
 use std::path::PathBuf;
@@ -119,15 +119,14 @@ fn main() -> Result<()> {
     state.config_path = config_path;
     state.library_path = SoundLibrary::default_library_path();
 
-    // PTT injection is opt-in: only install the OS driver when a PTT key is configured.
-    #[cfg(windows)]
-    if state.ptt.key().is_some() {
-        state.set_ptt_driver(Box::new(WindowsSendInputPttDriver));
-        info!(vk = ?state.ptt.key(), "automatic PTT key injection enabled");
-    }
-    #[cfg(not(windows))]
-    if state.ptt.key().is_some() {
-        tracing::warn!("automatic PTT key injection is only supported on Windows");
+    // Install the platform PTT driver (inert unless a PTT key is configured).
+    if is_platform_ptt_supported() {
+        state.set_ptt_driver(default_ptt_driver());
+        if state.ptt.key().is_some() {
+            info!(vk = ?state.ptt.key(), "automatic PTT key injection enabled");
+        }
+    } else if state.ptt.key().is_some() {
+        tracing::warn!("automatic PTT key injection is not supported on this platform");
     }
 
     info!(
@@ -220,6 +219,20 @@ fn main() -> Result<()> {
 
     let state = Arc::new(Mutex::new(state));
 
+    let mut global_hotkeys = match GlobalHotkeyService::start_default(Arc::clone(&state)) {
+        Ok(service) => {
+            info!("OS global hotkey listener started");
+            Some(service)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "OS global hotkey listener unavailable; continuing without global hotkeys"
+            );
+            None
+        }
+    };
+
     let poll_state = Arc::clone(&state);
     std::thread::spawn(move || poll_physical_decks(poll_state));
 
@@ -244,6 +257,9 @@ fn main() -> Result<()> {
     let ipc_endpoint = cli.ipc_endpoint.unwrap_or_else(default_ipc_endpoint);
     info!(endpoint = %ipc_endpoint, "listening for native DeckPad IPC");
     let serve_result = serve_ipc(&ipc_endpoint, state);
+    if let Some(service) = global_hotkeys.as_mut() {
+        service.shutdown();
+    }
     output_backend
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())

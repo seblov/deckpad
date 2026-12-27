@@ -1,6 +1,7 @@
 //! Runtime state owned by `deckpad-daemon`: configuration, sound library, playback, and decks.
 
 use crate::deck_hw::is_elgato_streamdeck_running;
+use crate::global_hotkeys::GlobalHotkeyManager;
 use crate::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyDispatcher, HotkeyTarget};
 use crate::ptt::{MockPttDriver, PttController, PttDriver, PttMode};
 use deckpad_audio::{
@@ -143,6 +144,8 @@ pub struct DaemonState {
     pub ptt: PttController,
     /// Sound hotkey bindings and dispatch state.
     pub hotkeys: HotkeyDispatcher,
+    /// Optional OS-level global hotkey registration manager.
+    global_hotkeys: Option<GlobalHotkeyManager>,
     /// Where `config` is persisted; `None` keeps config in memory only (tests).
     pub config_path: Option<PathBuf>,
     /// Where `library.json` is persisted on library sync; `None` keeps libraries in
@@ -193,7 +196,7 @@ impl DaemonState {
         {
             ptt.configure(Some(binding.vk_code), PttMode::PressAndHold);
         }
-        Self {
+        let mut state = Self {
             config,
             backend_name: String::new(),
             sounds: Vec::new(),
@@ -215,6 +218,7 @@ impl DaemonState {
             action_executor: ActionExecutor,
             ptt,
             hotkeys: HotkeyDispatcher::new(),
+            global_hotkeys: None,
             config_path: None,
             library_path: None,
             decks_path: None,
@@ -226,7 +230,9 @@ impl DaemonState {
             deck_brightness: HashMap::new(),
             previously_played: None,
             rng_state: seed_rng(),
-        }
+        };
+        state.rebuild_hotkey_bindings();
+        state
     }
 
     /// Build state pre-populated with a library (sorted by 1-based index).
@@ -402,13 +408,47 @@ impl DaemonState {
         self.audio_error = Some(err);
     }
 
-    /// Rebuild hotkey bindings from each sound's `hotkey` string.
+    /// Rebuild hotkey bindings from each sound's `hotkey` string and `stop_all_hotkey`,
+    /// then sync registrations to any attached OS global hotkey manager.
     pub fn rebuild_hotkey_bindings(&mut self) {
         self.hotkeys.clear();
         for sound in &self.sounds {
             if let Some(binding) = sound.hotkey.as_deref().and_then(HotkeyBinding::parse) {
                 self.hotkeys.bind(binding, HotkeyTarget::SoundId(sound.id));
             }
+        }
+        if let Some(stop_all) = self
+            .config
+            .hotkeys
+            .stop_all_hotkey
+            .as_deref()
+            .and_then(HotkeyBinding::parse)
+        {
+            self.hotkeys.bind(stop_all, HotkeyTarget::StopAll);
+        }
+        self.sync_global_hotkeys();
+    }
+
+    /// Attach an OS-level [`GlobalHotkeyManager`] and immediately sync active bindings.
+    pub fn attach_global_hotkey_manager(&mut self, manager: GlobalHotkeyManager) {
+        self.global_hotkeys = Some(manager);
+        self.sync_global_hotkeys();
+    }
+
+    /// Detach and return the OS-level [`GlobalHotkeyManager`], if attached.
+    pub fn detach_global_hotkey_manager(&mut self) -> Option<GlobalHotkeyManager> {
+        self.global_hotkeys.take()
+    }
+
+    /// Sync current hotkey bindings to the attached OS global hotkey manager (if any).
+    pub fn sync_global_hotkeys(&mut self) {
+        let desired = if self.config.hotkeys.global_hotkeys_enabled {
+            self.hotkeys.active_bindings()
+        } else {
+            Vec::new()
+        };
+        if let Some(manager) = self.global_hotkeys.as_mut() {
+            manager.sync_bindings(&desired);
         }
     }
 
@@ -727,6 +767,10 @@ impl DaemonState {
                     }
                     HotkeyTarget::Index(index) => {
                         self.sounds.iter().position(|sound| sound.index == index)
+                    }
+                    HotkeyTarget::StopAll => {
+                        self.stop_playback();
+                        return true;
                     }
                 };
                 let Some(position) = position else {
