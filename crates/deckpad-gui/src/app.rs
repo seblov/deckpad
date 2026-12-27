@@ -3,7 +3,12 @@
 mod ui;
 
 use crate::ipc_client::IpcClient;
+use crate::recorder_panel::{
+    RecorderPanelState, RecorderUiAction, write_fallback_wav,
+};
 use crate::theme;
+use crate::tray::{TrayAction, TrayController, should_hide_to_tray};
+use crate::waveform_editor::{WaveformEditorAction, WaveformEditorState};
 use deckpad_audio::AudioBackend;
 use deckpad_core::config::{AppConfig, RuntimeMode, default_config_path};
 use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
@@ -306,6 +311,11 @@ pub struct DeckPadApp {
     meter_l: f32,
     meter_r: f32,
     pub editor_open: bool,
+    pub waveform_editor: WaveformEditorState,
+    pub recorder: RecorderPanelState,
+    tray: Option<TrayController>,
+    pub window_visible: bool,
+    pub quit_requested: bool,
     inspector_label: String,
     inspector_color: String,
     inspector_sound: Option<usize>,
@@ -395,6 +405,7 @@ impl DeckPadApp {
             app.notice.clear();
         }
         app.editor_open = false;
+        app.tray = TrayController::new().ok();
         app
     }
 
@@ -449,6 +460,11 @@ impl DeckPadApp {
             meter_l: 0.0,
             meter_r: 0.0,
             editor_open: false,
+            waveform_editor: WaveformEditorState::default(),
+            recorder: RecorderPanelState::default(),
+            tray: None,
+            window_visible: true,
+            quit_requested: false,
             inspector_label: String::new(),
             inspector_color: String::new(),
             inspector_sound: None,
@@ -687,12 +703,190 @@ impl DeckPadApp {
     pub fn open_clip_editor(&mut self, index: usize) {
         if index < self.list.sounds.len() {
             self.selected_sound = Some(index);
+            let edit = self.edits.get(index).cloned().unwrap_or_default();
+            let duration_ms = self.clip_duration_ms(index);
+            self.waveform_editor.open(index, edit, duration_ms);
             self.editor_open = true;
         }
     }
 
     pub fn close_clip_editor(&mut self) {
         self.editor_open = false;
+    }
+
+    /// Persist the current sound library (including clip edits) to `library.json`.
+    pub fn save_library_to_disk(&mut self) -> bool {
+        let library = self.library_snapshot();
+        self.sync_library();
+        match SoundLibrary::default_library_path() {
+            Some(path) => match library.save_json(&path) {
+                Ok(()) => {
+                    self.notice = format!("Saved library to {}", path.display());
+                    true
+                }
+                Err(err) => {
+                    self.notice = format!("Could not save library: {err}");
+                    false
+                }
+            },
+            None => {
+                self.notice = "No library path available on this platform.".into();
+                false
+            }
+        }
+    }
+
+    /// Handle actions emitted by the interactive Waveform Clip Editor.
+    pub fn handle_waveform_editor_action(
+        &mut self,
+        index: usize,
+        action: WaveformEditorAction,
+    ) {
+        match action {
+            WaveformEditorAction::Preview(edit) => {
+                if index < self.edits.len() {
+                    self.edits[index] = edit;
+                    self.library_dirty = true;
+                }
+                self.play_sound(index);
+            }
+            WaveformEditorAction::Apply(edit) => {
+                if index < self.edits.len() {
+                    self.edits[index] = edit;
+                    self.library_dirty = true;
+                    self.sync_library();
+                    self.notice = "Applied clip edits.".into();
+                }
+            }
+            WaveformEditorAction::Save(edit) => {
+                if index < self.edits.len() {
+                    self.edits[index] = edit;
+                    self.library_dirty = true;
+                }
+                self.save_library_to_disk();
+            }
+            WaveformEditorAction::SetPlaybackMode(mode) => {
+                self.playback_mode = mode;
+            }
+            WaveformEditorAction::Close => {
+                self.close_clip_editor();
+            }
+        }
+    }
+
+    /// Handle actions emitted by the built-in Recorder UI panel.
+    pub fn handle_recorder_action(&mut self, action: RecorderUiAction, now: Instant) {
+        match action {
+            RecorderUiAction::Start {
+                source,
+                output_path,
+            } => {
+                let path_str = output_path.to_string_lossy().into_owned();
+                let via_daemon = if self.ipc.is_connected() {
+                    match self.ipc.start_recording(source, Some(path_str)) {
+                        Ok(status) => {
+                            if let Some(status) = status {
+                                self.recorder.apply_daemon_status(&status, now);
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                self.recorder.begin_recording(now, output_path, via_daemon);
+            }
+            RecorderUiAction::Stop => {
+                let daemon_path = if self.ipc.is_connected() {
+                    self.ipc
+                        .stop_recording()
+                        .ok()
+                        .flatten()
+                        .and_then(|status| status.output_path.map(PathBuf::from))
+                } else {
+                    None
+                };
+                self.recorder.finish_recording(now, daemon_path);
+            }
+            RecorderUiAction::SaveToLibrary {
+                title,
+                path,
+                duration,
+            } => {
+                if !path.is_file()
+                    && let Err(err) = write_fallback_wav(&path, duration)
+                {
+                    self.recorder.status_message = format!("Could not write recording: {err}");
+                    self.notice = self.recorder.status_message.clone();
+                    return;
+                }
+                let index = self.add_sound_from_path(&path);
+                if let Some(sound) = self.list.sounds.get_mut(index) {
+                    sound.title = title.clone();
+                    let secs = duration.as_secs().max(1);
+                    sound.duration_secs = secs;
+                    sound.duration = format!("{}:{:02}", secs / 60, secs % 60);
+                }
+                self.clip_cache.borrow_mut().remove(&path);
+                self.library_dirty = true;
+                self.save_library_to_disk();
+                self.recorder.mark_saved(&title);
+                self.notice = format!("Saved recording '{title}' to sound library.");
+            }
+            RecorderUiAction::Discard => {
+                self.recorder.discard();
+            }
+            RecorderUiAction::Close => {
+                self.recorder.close_panel();
+            }
+        }
+    }
+
+    /// Poll native system tray events and enforce close-to-tray when configured.
+    pub fn poll_tray(&mut self, ctx: &egui::Context) {
+        let actions = self
+            .tray
+            .as_ref()
+            .map(TrayController::poll_actions)
+            .unwrap_or_default();
+        for action in actions {
+            match action {
+                TrayAction::ShowHide => {
+                    self.window_visible = !self.window_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.window_visible));
+                    if self.window_visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                TrayAction::StopAll => {
+                    self.stop_all();
+                }
+                TrayAction::Quit => {
+                    self.quit_requested = true;
+                    self.tray = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && should_hide_to_tray(
+                self.config.runtime.minimize_to_tray,
+                self.quit_requested,
+                self.pending_exit_for_update,
+                self.tray.is_some(),
+            )
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_visible = false;
+        }
+    }
+
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
     }
 
     pub fn config_path(&self) -> Option<PathBuf> {
@@ -1893,6 +2087,17 @@ impl DeckPadApp {
         if self.library_needs_sync() {
             self.sync_library();
         }
+        if self.recorder.is_recording() && self.ipc.is_connected() {
+            if let Some(status) = self.ipc.get_recorder_status()
+                && status.is_recording
+            {
+                self.recorder.apply_daemon_status(&status, now);
+            } else {
+                self.recorder.tick_local_meter(now);
+            }
+        } else {
+            self.recorder.tick_local_meter(now);
+        }
         self.advance_playback(now);
         let (left, right) = self.meter_levels(now);
         self.meter_l += (left - self.meter_l) * 0.4;
@@ -1926,7 +2131,10 @@ impl DeckPadApp {
     }
 
     fn has_activity(&self) -> bool {
-        !self.active_sounds.is_empty() || !self.queued.is_empty() || self.last_pressed.is_some()
+        !self.active_sounds.is_empty()
+            || !self.queued.is_empty()
+            || self.last_pressed.is_some()
+            || self.recorder.is_recording()
     }
 
     pub fn active_sound_count(&self) -> usize {

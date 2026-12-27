@@ -42,7 +42,7 @@ pub const TOP_BAR_HEIGHT: f32 = 44.0;
 pub const TRANSPORT_BAR_HEIGHT: f32 = 54.0;
 pub const SIDEBAR_WIDTH: f32 = 188.0;
 pub const TABLE_ROW_HEIGHT: f32 = 36.0;
-pub const CLIP_EDITOR_HEIGHT: f32 = 276.0;
+pub const CLIP_EDITOR_HEIGHT: f32 = 324.0;
 pub const INSPECTOR_WIDTH: f32 = 300.0;
 
 /// Windows system font files loaded when present; built-in egui fonts stay as fallback.

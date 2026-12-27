@@ -2,11 +2,12 @@
 
 use super::{field_label, secondary_text, section_heading};
 use crate::app::{
-    DeckPadApp, MAX_MASTER_DB, MIN_MASTER_DB, WAVEFORM_BARS, format_hotkey, playback_mode_label,
-    routing_label, truncate_label,
+    DeckPadApp, MAX_MASTER_DB, MIN_MASTER_DB, WAVEFORM_BARS, format_hotkey, routing_label,
+    truncate_label,
 };
 use crate::theme::{self, ButtonKind, colors};
-use deckpad_core::sound::{PlaybackMode, RoutingTarget, SoundEdit};
+use crate::waveform_editor::WaveformClipInfo;
+use deckpad_core::sound::RoutingTarget;
 use deckpad_core::spl::{CategoryType, Sound};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Rect, RichText, ScrollArea,
@@ -178,6 +179,14 @@ impl DeckPadApp {
             theme::text_input(ui, &mut self.search, "Search sounds", search_width);
             if theme::button(ui, "+ Add Sound", ButtonKind::Primary, true).clicked() {
                 self.pick_add_sounds();
+            }
+            let rec_label = if self.recorder.is_recording() {
+                "● Recording"
+            } else {
+                "Record"
+            };
+            if theme::button(ui, rec_label, ButtonKind::Secondary, true).clicked() {
+                self.recorder.open_panel();
             }
             if theme::button(ui, "Import .spl", ButtonKind::Ghost, true).clicked() {
                 self.pick_import_spl();
@@ -404,7 +413,7 @@ impl DeckPadApp {
             .filter(|&index| index < self.list.sounds.len())
         else {
             ui.horizontal(|ui| {
-                section_heading(ui, "Clip editor");
+                section_heading(ui, "Waveform Clip Editor");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::button(ui, "Close", ButtonKind::Ghost, true).clicked() {
                         self.close_clip_editor();
@@ -419,257 +428,23 @@ impl DeckPadApp {
         let decoded = self.decoded_clip_for(index);
         let peaks = match &decoded {
             Some(clip) => clip.peaks.clone(),
-            None => {
-                Self::waveform_peaks(index, &self.list.sounds[index], WAVEFORM_BARS)
-            }
+            None => Self::waveform_peaks(index, &self.list.sounds[index], WAVEFORM_BARS),
         };
-        let edit_snapshot = match self.edits.get(index) {
-            Some(edit) => edit.clone(),
-            None => SoundEdit::default(),
+        let current_edit = self.edits.get(index).cloned().unwrap_or_default();
+        self.waveform_editor
+            .ensure_synced(index, &current_edit, duration_ms);
+
+        let info = WaveformClipInfo {
+            title: &title,
+            duration_ms,
+            peaks: &peaks,
+            peak_amplitude: decoded.as_ref().map(|c| c.peak_amplitude),
+            measured_lufs: decoded.as_ref().map(|c| c.lufs),
+            decoded_from_file: decoded.is_some(),
+            playback_mode: self.playback_mode,
         };
-        let mut new_edit = edit_snapshot.clone();
-        let mut playback_mode = self.playback_mode;
-        let mut close_requested = false;
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            section_heading(ui, "Clip editor");
-            ui.add_sized(
-                [180.0, 22.0],
-                egui::Label::new(RichText::new(&title).color(colors::TEXT)).truncate(),
-            );
-            ui.label(
-                RichText::new(format!("{:.2}s", duration_ms as f32 / 1000.0))
-                    .monospace()
-                    .small()
-                    .color(colors::TEXT_SECONDARY),
-            );
-            if let Some(clip) = &decoded {
-                ui.label(
-                    RichText::new(format!(
-                        "{:.1} LUFS · {:.1} dB Soundpad",
-                        clip.lufs,
-                        deckpad_audio::lufs_to_soundpad_db(clip.lufs)
-                    ))
-                    .monospace()
-                    .small()
-                    .color(colors::TEXT_SECONDARY),
-                );
-            } else {
-                ui.label(
-                    RichText::new("No audio file decoded — waveform preview")
-                        .small()
-                        .color(colors::TEXT_SECONDARY),
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, "Close", ButtonKind::Ghost, true).clicked() {
-                    close_requested = true;
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-        let width = ui.available_width().max(160.0);
-        let (wave_rect, _) = ui.allocate_exact_size(Vec2::new(width, 74.0), Sense::hover());
-        let painter = ui.painter();
-        let inner = wave_rect.shrink2(Vec2::new(2.0, 6.0));
-        painter.hline(
-            inner.x_range(),
-            inner.center().y,
-            Stroke::new(1.0, colors::HAIRLINE),
-        );
-        let duration_ms = duration_ms.max(1);
-        let trim_start = edit_snapshot.trim_start_ms.unwrap_or(0).min(duration_ms);
-        let trim_end = edit_snapshot
-            .trim_end_ms
-            .unwrap_or(duration_ms)
-            .clamp(trim_start, duration_ms);
-        let start_frac = trim_start as f32 / duration_ms as f32;
-        let end_frac = trim_end as f32 / duration_ms as f32;
-        let fade_in_end =
-            start_frac + edit_snapshot.fade_in_ms as f32 / duration_ms as f32;
-        let fade_out_start =
-            end_frac - edit_snapshot.fade_out_ms as f32 / duration_ms as f32;
-        let bar_count = peaks.len().max(1) as f32;
-        let bar_w = (inner.width() / bar_count).max(1.0);
-        let mid_y = inner.center().y;
-        for (bar_index, peak) in peaks.iter().enumerate() {
-            let frac = (bar_index as f32 + 0.5) / bar_count;
-            let in_trim = frac >= start_frac && frac <= end_frac;
-            let mut amp = peak * inner.height() * 0.46;
-            if in_trim {
-                if fade_in_end > start_frac && frac < fade_in_end {
-                    amp *= ((frac - start_frac) / (fade_in_end - start_frac)).clamp(0.0, 1.0);
-                }
-                if fade_out_start < end_frac && frac > fade_out_start {
-                    amp *= ((end_frac - frac) / (end_frac - fade_out_start)).clamp(0.0, 1.0);
-                }
-            }
-            let amp = amp.max(1.0);
-            let x = inner.left() + bar_index as f32 * bar_w;
-            let bar = Rect::from_min_max(
-                egui::pos2(x, mid_y - amp),
-                egui::pos2(x + (bar_w - 1.0).max(1.0), mid_y + amp),
-            );
-            let color = if !in_trim {
-                colors::INTERACTIVE
-            } else {
-                colors::TEXT
-            };
-            painter.rect_filled(bar, CornerRadius::same(1), color);
-        }
-        for frac in [start_frac, end_frac] {
-            let x = inner.left() + inner.width() * frac.clamp(0.0, 1.0);
-            painter.line_segment(
-                [
-                    egui::pos2(x, inner.top()),
-                    egui::pos2(x, inner.bottom()),
-                ],
-                Stroke::new(1.0, colors::TEXT_SECONDARY),
-            );
-        }
-
-        ui.add_space(8.0);
-        let duration_f = duration_ms as f32;
-        egui::Grid::new("clip_editor_controls")
-            .num_columns(2)
-            .spacing([16.0, 8.0])
-            .show(ui, |ui| {
-                field_label(ui, "Trim");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut start =
-                        new_edit.trim_start_ms.unwrap_or(0).min(duration_ms) as f32;
-                    let mut end = new_edit
-                        .trim_end_ms
-                        .unwrap_or(duration_ms)
-                        .clamp(start as u64, duration_ms) as f32;
-                    let mut changed = false;
-                    if theme::slider(ui, &mut start, 0.0..=duration_f, 128.0).changed() {
-                        changed = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("{:.0} ms start", start))
-                            .monospace()
-                            .small()
-                            .color(colors::TEXT_SECONDARY),
-                    );
-                    if theme::slider(ui, &mut end, 0.0..=duration_f, 128.0).changed() {
-                        changed = true;
-                    }
-                    ui.label(
-                        RichText::new(format!("{:.0} ms end", end))
-                            .monospace()
-                            .small()
-                            .color(colors::TEXT_SECONDARY),
-                    );
-                    if changed {
-                        if start > end {
-                            end = start;
-                        }
-                        new_edit.trim_start_ms = Some(start.round() as u64);
-                        new_edit.trim_end_ms = Some(end.round() as u64);
-                    }
-                });
-                ui.end_row();
-
-                field_label(ui, "Fades & gain");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut fade_in = new_edit.fade_in_ms as f32;
-                    let mut fade_out = new_edit.fade_out_ms as f32;
-                    let mut gain = new_edit.gain_db;
-                    if theme::slider(ui, &mut fade_in, 0.0..=2000.0, 104.0).changed() {
-                        new_edit.fade_in_ms = fade_in.round() as u32;
-                    }
-                    ui.label(
-                        RichText::new(format!("{} ms in", new_edit.fade_in_ms))
-                            .monospace()
-                            .small()
-                            .color(colors::TEXT_SECONDARY),
-                    );
-                    if theme::slider(ui, &mut fade_out, 0.0..=2000.0, 104.0).changed() {
-                        new_edit.fade_out_ms = fade_out.round() as u32;
-                    }
-                    ui.label(
-                        RichText::new(format!("{} ms out", new_edit.fade_out_ms))
-                            .monospace()
-                            .small()
-                            .color(colors::TEXT_SECONDARY),
-                    );
-                    if theme::slider(ui, &mut gain, -24.0..=24.0, 104.0).changed() {
-                        new_edit.gain_db = gain;
-                    }
-                    ui.label(
-                        RichText::new(format!("{:+.1} dB gain", new_edit.gain_db))
-                            .monospace()
-                            .small()
-                            .color(colors::TEXT_SECONDARY),
-                    );
-                });
-                ui.end_row();
-
-                field_label(ui, "Normalize");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut normalize = new_edit.normalize_target_db.is_some();
-                    if theme::checkbox(ui, &mut normalize, "Auto-normalize").changed() {
-                        new_edit.normalize_target_db = if normalize {
-                            Some(-1.0)
-                        } else {
-                            None
-                        };
-                    }
-                    if let Some(target) = new_edit.normalize_target_db.as_mut() {
-                        let mut value = *target;
-                        if theme::slider(ui, &mut value, -24.0..=0.0, 104.0).changed() {
-                            *target = value;
-                        }
-                        ui.label(
-                            RichText::new(format!("{:.1} dB peak target", *target))
-                                .monospace()
-                                .small()
-                                .color(colors::TEXT_SECONDARY),
-                        );
-                    }
-                    if theme::button(ui, "Reset Clip", ButtonKind::Ghost, true).clicked() {
-                        new_edit = SoundEdit::default();
-                    }
-                });
-                ui.end_row();
-
-                field_label(ui, "Playback mode");
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for mode in [
-                        PlaybackMode::StopPrevious,
-                        PlaybackMode::Overlap,
-                        PlaybackMode::Loop,
-                        PlaybackMode::Queue,
-                    ] {
-                        if theme::choice_button(
-                            ui,
-                            playback_mode_label(mode),
-                            playback_mode == mode,
-                        )
-                        .clicked()
-                        {
-                            playback_mode = mode;
-                        }
-                    }
-                });
-                ui.end_row();
-            });
-
-        if new_edit != edit_snapshot && index < self.edits.len() {
-            self.edits[index] = new_edit;
-        }
-        if playback_mode != self.playback_mode {
-            self.playback_mode = playback_mode;
-        }
-        if close_requested {
-            self.close_clip_editor();
+        if let Some(action) = self.waveform_editor.ui(ui, &info) {
+            self.handle_waveform_editor_action(index, action);
         }
     }
 }

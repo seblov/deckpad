@@ -186,6 +186,47 @@ pub enum DaemonCommand {
         page_index: usize,
         key_index: u8,
     },
+    /// Start audio clip recording from the requested capture source.
+    StartRecording {
+        source: CaptureSource,
+        output_path: Option<String>,
+    },
+    /// Stop an active audio clip recording and finalize the output file.
+    StopRecording,
+    /// Query live recorder state (active flag, elapsed ms, live peak meter, output path).
+    GetRecorderStatus,
+}
+
+/// Audio capture source selectable in the built-in clip recorder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSource {
+    #[default]
+    Microphone,
+    Speakers,
+    Both,
+}
+
+/// Snapshot of live daemon recorder state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecorderStatus {
+    pub is_recording: bool,
+    pub source: CaptureSource,
+    pub elapsed_ms: u64,
+    pub peak_level: f32,
+    pub output_path: Option<String>,
+}
+
+impl Default for RecorderStatus {
+    fn default() -> Self {
+        Self {
+            is_recording: false,
+            source: CaptureSource::Microphone,
+            elapsed_ms: 0,
+            peak_level: 0.0,
+            output_path: None,
+        }
+    }
 }
 
 /// One audio endpoint exposed for input/output device selection.
@@ -228,6 +269,7 @@ pub enum DaemonResponse {
         profile: Option<DeckProfile>,
         active_page: usize,
     },
+    RecorderStatus(RecorderStatus),
     Error(String),
 }
 
@@ -464,6 +506,12 @@ mod tests {
                     action: crate::deck::DeckAction::StopAll,
                 },
             },
+            DaemonCommand::StartRecording {
+                source: CaptureSource::Both,
+                output_path: Some("clip.wav".to_string()),
+            },
+            DaemonCommand::StopRecording,
+            DaemonCommand::GetRecorderStatus,
         ];
 
         for cmd in commands {
@@ -518,6 +566,13 @@ mod tests {
                 profile: None,
                 active_page: 0,
             },
+            DaemonResponse::RecorderStatus(RecorderStatus {
+                is_recording: true,
+                source: CaptureSource::Microphone,
+                elapsed_ms: 1250,
+                peak_level: 0.65,
+                output_path: Some("rec.wav".to_string()),
+            }),
         ];
 
         for response in responses {

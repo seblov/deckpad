@@ -166,6 +166,12 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
             Ok(()) => DaemonResponse::Ok,
             Err(err) => DaemonResponse::Error(err),
         },
+        DaemonCommand::StartRecording { .. } | DaemonCommand::StopRecording => {
+            DaemonResponse::Error("audio recorder is not yet connected in daemon".into())
+        }
+        DaemonCommand::GetRecorderStatus => {
+            DaemonResponse::RecorderStatus(deckpad_core::ipc::RecorderStatus::default())
+        }
     }
 }
 
