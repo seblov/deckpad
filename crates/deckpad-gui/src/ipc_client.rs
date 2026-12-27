@@ -8,8 +8,9 @@
 use deckpad_core::config::AppConfig;
 use deckpad_core::deck::{DeckKey, DeckProfile};
 use deckpad_core::ipc::{
-    DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, PhysicalDeckInfo,
-    default_ipc_endpoint, read_frame, write_frame,
+    CaptureSource, DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice,
+    IpcRecordingFormat, PhysicalDeckInfo, RecordingStatus, default_ipc_endpoint, read_frame,
+    write_frame,
 };
 use deckpad_core::sound::{RoutingTarget, SoundId};
 use std::io::{Read, Write};
@@ -406,6 +407,50 @@ impl IpcClient {
                 .unwrap_or_else(|| "daemon not connected".into())),
         }
     }
+
+    pub fn start_recording(
+        &mut self,
+        source: CaptureSource,
+        format: Option<IpcRecordingFormat>,
+    ) -> Result<(), String> {
+        match self.request(&DaemonCommand::StartRecording { source, format }) {
+            Some(DaemonResponse::Ok) => Ok(()),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
+
+    pub fn stop_recording(
+        &mut self,
+        output_path: Option<std::path::PathBuf>,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        match self.request(&DaemonCommand::StopRecording {
+            output_path,
+            format: Some(IpcRecordingFormat::Wav),
+            import_to_library: false,
+            title: None,
+        }) {
+            Some(DaemonResponse::RecordingStopped { path, .. }) => Ok(path),
+            Some(DaemonResponse::Ok) => Ok(None),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
+
+    pub fn get_recorder_status(&mut self) -> Option<RecordingStatus> {
+        match self.request(&DaemonCommand::GetRecordingStatus) {
+            Some(DaemonResponse::RecordingStatus(status)) => Some(status),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -466,6 +511,11 @@ mod tests {
         assert!(!client.push_deck_to_hardware("deck-1"));
         assert!(!client.reset_physical_deck("deck-1"));
         assert!(client.clear_deck_key("deck-1", 0, 0).is_err());
+        assert!(client
+            .start_recording(CaptureSource::Microphone, None)
+            .is_err());
+        assert!(client.stop_recording(None).is_err());
+        assert!(client.get_recorder_status().is_none());
         assert!(!client.is_connected());
     }
 

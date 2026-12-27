@@ -209,13 +209,17 @@ pub enum DaemonCommand {
 }
 
 /// Recording capture source exposed over IPC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IpcRecordingSource {
+    #[default]
     Microphone,
     Speakers,
     Both,
 }
+
+/// Alias for [`IpcRecordingSource`] used by the GUI recorder panel.
+pub type CaptureSource = IpcRecordingSource;
 
 /// Output encoding format for saved recordings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

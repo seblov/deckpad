@@ -266,6 +266,22 @@ impl DeckPadApp {
             }
         }
         ui.add_space(8.0);
+        let mut minimize_to_tray = self.config.runtime.minimize_to_tray;
+        if theme::checkbox(
+            ui,
+            &mut minimize_to_tray,
+            "Minimize / close window to system tray",
+        )
+        .changed()
+        {
+            self.config.runtime.minimize_to_tray = minimize_to_tray;
+        }
+        ui.add_space(4.0);
+        secondary_text(
+            ui,
+            "When enabled, closing the window hides DeckPad to the system tray (use Quit in the tray menu to exit).",
+        );
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
             if self.ipc.is_connected() {

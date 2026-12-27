@@ -48,6 +48,7 @@ impl DeckPadApp {
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
+        self.poll_tray(&ctx);
         self.tick(now);
         self.poll_updater(&ctx);
         if self.pending_exit_for_update {
@@ -55,6 +56,8 @@ impl DeckPadApp {
         }
         if self.has_activity() {
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.has_tray() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         if self.ipc.is_connected() {
             let wait = self
@@ -89,6 +92,9 @@ impl DeckPadApp {
             ViewTab::Settings => self.ui_settings(ui),
         }
         self.ui_bind_sound_modal(&ctx);
+        if let Some(action) = self.recorder.ui(&ctx, now) {
+            self.handle_recorder_action(action, now);
+        }
     }
 
     fn ui_bind_sound_modal(&mut self, ctx: &egui::Context) {

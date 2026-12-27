@@ -63,6 +63,9 @@ pub enum RuntimeMode {
 pub struct RuntimeConfig {
     #[serde(default)]
     pub mode: RuntimeMode,
+    /// Hide the desktop window to the native system tray when closing/minimizing instead of quitting.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
 }
 
 /// Persistent user configuration (`config.toml`).
