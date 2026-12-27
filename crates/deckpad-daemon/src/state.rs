@@ -3,6 +3,7 @@
 use crate::deck_hw::is_elgato_streamdeck_running;
 use crate::global_hotkeys::GlobalHotkeyManager;
 use crate::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyDispatcher, HotkeyTarget};
+use crate::plugin_bridge::{EmptyPluginRuntime, PluginRuntime};
 use crate::ptt::{MockPttDriver, PttController, PttDriver, PttMode};
 use deckpad_audio::{
     AudioRecorder, CpalBackend, Envelope, FadeCurve, MicControlState, MicInjectionMode,
@@ -11,7 +12,7 @@ use deckpad_audio::{
     decode_file, linear_to_db, routes_mic,
 };
 use deckpad_core::config::AppConfig;
-use deckpad_core::deck::{DeckAction, DeckKey, DeckProfile, KeyVisual};
+use deckpad_core::deck::{DeckAction, DeckKey, DeckProfile, DialBinding, KeyVisual};
 use deckpad_core::ipc::{
     DaemonStatus, IpcRecordingSource, PhysicalDeckInfo, RecordingStatus,
 };
@@ -182,6 +183,12 @@ pub struct DaemonState {
     pub mic_sink: Option<Arc<dyn MicInjectionSink>>,
     /// Last brightness percent set per deck.
     deck_brightness: HashMap<String, u8>,
+    /// Pre-sleep brightness for decks currently blanked by `DeckAction::SleepDeck`.
+    sleeping_decks: HashMap<String, u8>,
+    /// Per-`(deck_id, page_index, key_index)` toggle state for `DeckAction::MultiActionSwitch`.
+    multi_action_switch_states: HashMap<(String, usize, usize), bool>,
+    /// Attached Stream Deck `.sdPlugin` runtime host (defaults to an empty runtime).
+    pub plugin_runtime: Box<dyn PluginRuntime>,
     previously_played: Option<u32>,
     rng_state: u64,
 }
@@ -248,6 +255,9 @@ impl DaemonState {
             cpal_backend: None,
             mic_sink: None,
             deck_brightness: HashMap::new(),
+            sleeping_decks: HashMap::new(),
+            multi_action_switch_states: HashMap::new(),
+            plugin_runtime: Box::new(EmptyPluginRuntime),
             previously_played: None,
             rng_state: seed_rng(),
         };
@@ -336,6 +346,16 @@ impl DaemonState {
     /// Install the PTT driver used for synthetic key injection (e.g. `SendInput` on Windows).
     pub fn set_ptt_driver(&mut self, driver: Box<dyn PttDriver>) {
         self.ptt.set_driver(driver);
+    }
+
+    /// Attach a Stream Deck `.sdPlugin` runtime host (e.g. `PluginHost` or `MockPluginRuntime`).
+    pub fn set_plugin_runtime(&mut self, runtime: Box<dyn PluginRuntime>) {
+        self.plugin_runtime = runtime;
+    }
+
+    /// Returns whether `deck_id` is currently blanked in sleep mode.
+    pub fn is_deck_sleeping(&self, deck_id: &str) -> bool {
+        self.sleeping_decks.contains_key(deck_id)
     }
 
     /// Replace configuration and resync live state (master volume, PTT, hotkeys, voice blocking).
@@ -1296,6 +1316,19 @@ impl DaemonState {
         deck_id: &str,
         input: DeckInput,
     ) -> Result<Vec<DeckEvent>, String> {
+        let is_wake_input = matches!(
+            input,
+            DeckInput::KeyPress { .. }
+                | DeckInput::DialRotate { .. }
+                | DeckInput::DialPress { .. }
+                | DeckInput::TouchTap { .. }
+                | DeckInput::TouchSwipe { .. }
+                | DeckInput::TouchPointPress { .. }
+        );
+        if is_wake_input && let Some(saved_brightness) = self.sleeping_decks.remove(deck_id) {
+            self.set_deck_brightness(deck_id, saved_brightness)?;
+            return Ok(Vec::new());
+        }
         let events = ActionExecutor::handle_input(&mut self.decks, deck_id, input)
             .map_err(|err| err.to_string())?;
         self.apply_deck_events(events.clone());
@@ -1303,11 +1336,14 @@ impl DaemonState {
     }
 
     pub fn set_deck_brightness(&mut self, deck_id: &str, percent: u8) -> Result<(), String> {
+        let clamped = percent.min(100);
         self.decks
-            .set_brightness(deck_id, percent)
+            .set_brightness(deck_id, clamped)
             .map_err(|err| err.to_string())?;
-        self.deck_brightness
-            .insert(deck_id.to_string(), percent.min(100));
+        self.deck_brightness.insert(deck_id.to_string(), clamped);
+        if clamped > 0 {
+            self.sleeping_decks.remove(deck_id);
+        }
         Ok(())
     }
 
@@ -1448,11 +1484,34 @@ impl DaemonState {
         Ok(())
     }
 
+    fn resolve_dial_binding(&self, deck_id: &str, dial_index: usize) -> Option<DialBinding> {
+        let page_index = self.decks.active_page(deck_id)?;
+        self.decks
+            .profile(deck_id)?
+            .pages
+            .get(page_index)?
+            .dials
+            .get(&dial_index)
+            .cloned()
+    }
+
     /// Apply actions and page changes emitted by [`ActionExecutor`] to daemon state.
     pub fn apply_deck_events(&mut self, events: Vec<DeckEvent>) {
+        let mut last_key: Option<(String, usize)> = None;
         for event in events {
             match event {
-                DeckEvent::Action { action, .. } => self.execute_deck_action(action),
+                DeckEvent::KeyPressed { deck_id, key_index } => {
+                    last_key = Some((deck_id, key_index));
+                }
+                DeckEvent::Action { deck_id, action } => {
+                    let page_index = self.decks.active_page(&deck_id).unwrap_or(0);
+                    let key_index = last_key
+                        .as_ref()
+                        .filter(|(id, _)| id == &deck_id)
+                        .map(|(_, idx)| *idx)
+                        .unwrap_or(0);
+                    self.execute_deck_action_with_ctx(action, Some((&deck_id, page_index, key_index)));
+                }
                 DeckEvent::PageChanged { deck_id, .. } => {
                     if let Err(err) = self.push_deck_to_hardware(&deck_id) {
                         tracing::warn!(
@@ -1462,12 +1521,67 @@ impl DaemonState {
                         );
                     }
                 }
+                DeckEvent::DialRotated {
+                    deck_id,
+                    dial_index,
+                    delta,
+                } => {
+                    if delta != 0
+                        && let Some(binding) = self.resolve_dial_binding(&deck_id, dial_index)
+                    {
+                        let action = if delta > 0 {
+                            binding.turn_cw
+                        } else {
+                            binding.turn_ccw
+                        };
+                        if let Some(action) = action {
+                            let page_index = self.decks.active_page(&deck_id).unwrap_or(0);
+                            let steps = delta.unsigned_abs().min(32);
+                            for _ in 0..steps {
+                                self.execute_deck_action_with_ctx(
+                                    (*action).clone(),
+                                    Some((&deck_id, page_index, 10_000 + dial_index)),
+                                );
+                            }
+                        }
+                    }
+                }
+                DeckEvent::DialPressed {
+                    deck_id,
+                    dial_index,
+                } => {
+                    if let Some(binding) = self.resolve_dial_binding(&deck_id, dial_index)
+                        && let Some(action) = binding.press
+                    {
+                        let page_index = self.decks.active_page(&deck_id).unwrap_or(0);
+                        self.execute_deck_action_with_ctx(
+                            *action,
+                            Some((&deck_id, page_index, 10_000 + dial_index)),
+                        );
+                    }
+                }
+                DeckEvent::TouchTapped { deck_id, x, .. } => {
+                    let dial_index = (usize::from(x) / 200).min(3);
+                    if let Some(binding) = self.resolve_dial_binding(&deck_id, dial_index)
+                        && let Some(action) = binding.touch_tap
+                    {
+                        let page_index = self.decks.active_page(&deck_id).unwrap_or(0);
+                        self.execute_deck_action_with_ctx(
+                            *action,
+                            Some((&deck_id, page_index, 10_000 + dial_index)),
+                        );
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    fn execute_deck_action(&mut self, action: deckpad_core::deck::DeckAction) {
+    fn execute_deck_action_with_ctx(
+        &mut self,
+        action: deckpad_core::deck::DeckAction,
+        ctx: Option<(&str, usize, usize)>,
+    ) {
         use deckpad_core::deck::DeckAction;
         match action {
             DeckAction::PlaySound { sound_id, routing } => {
@@ -1498,6 +1612,16 @@ impl DaemonState {
             }
             DeckAction::AdjustVolume { delta_db } => {
                 self.set_master_volume_db(self.master_volume_db + delta_db);
+            }
+            DeckAction::SwitchPage { .. }
+            | DeckAction::OpenFolder { .. }
+            | DeckAction::NavigateBack => {
+                if let Some((deck_id, _, _)) = ctx
+                    && let Ok(events) =
+                        ActionExecutor::execute_action(&mut self.decks, deck_id, &action)
+                {
+                    self.apply_deck_events(events);
+                }
             }
             DeckAction::SendHotkey { chord } => {
                 if let Err(err) = crate::actions_exec::send_hotkey(&chord) {
@@ -1536,17 +1660,83 @@ impl DaemonState {
             }
             DeckAction::MultiAction { actions } => {
                 for step in actions {
-                    self.execute_deck_action(step);
+                    self.execute_deck_action_with_ctx(step, ctx);
                 }
             }
-            DeckAction::PluginAction { uuid, name, .. } => {
-                tracing::info!(
-                    uuid = %uuid,
-                    name = %name,
-                    "preserved third-party Elgato plugin action pressed (run via Elgato Stream Deck software to execute)"
-                );
+            DeckAction::MultiActionSwitch { state_a, state_b } => {
+                let slot = ctx
+                    .map(|(deck_id, page, key)| (deck_id.to_string(), page, key))
+                    .unwrap_or_else(|| (String::new(), 0, 0));
+                let entry = self.multi_action_switch_states.entry(slot).or_insert(false);
+                let run_b = *entry;
+                *entry = !*entry;
+                let steps = if run_b { state_b } else { state_a };
+                for step in steps {
+                    self.execute_deck_action_with_ctx(step, ctx);
+                }
             }
-            _ => {}
+            DeckAction::RandomAction { actions } => {
+                if !actions.is_empty() {
+                    let pick = (self.next_random() % actions.len() as u64) as usize;
+                    if let Some(chosen) = actions.into_iter().nth(pick) {
+                        self.execute_deck_action_with_ctx(chosen, ctx);
+                    }
+                }
+            }
+            DeckAction::SetBrightness { percent } => {
+                if let Some((deck_id, _, _)) = ctx
+                    && let Err(err) = self.set_deck_brightness(deck_id, percent)
+                {
+                    tracing::warn!(
+                        deck_id = %deck_id,
+                        percent,
+                        error = %err,
+                        "set brightness action failed"
+                    );
+                }
+            }
+            DeckAction::SleepDeck => {
+                if let Some((deck_id, _, _)) = ctx {
+                    let saved = self
+                        .deck_brightness
+                        .get(deck_id)
+                        .copied()
+                        .filter(|&b| b > 0)
+                        .unwrap_or(DEFAULT_DECK_BRIGHTNESS);
+                    self.sleeping_decks.insert(deck_id.to_string(), saved);
+                    if let Err(err) = self.set_deck_brightness(deck_id, 0) {
+                        tracing::warn!(
+                            deck_id = %deck_id,
+                            error = %err,
+                            "sleep deck action failed"
+                        );
+                    }
+                }
+            }
+            DeckAction::PluginAction {
+                uuid,
+                name,
+                settings,
+            } => {
+                let context = match ctx {
+                    Some((deck_id, page_index, key_index)) => {
+                        format!("{deck_id}:{page_index}:{key_index}")
+                    }
+                    None => uuid.clone(),
+                };
+                if let Err(err) = self
+                    .plugin_runtime
+                    .trigger_action(&uuid, &context, settings, false)
+                {
+                    tracing::warn!(
+                        uuid = %uuid,
+                        name = %name,
+                        context = %context,
+                        error = %err,
+                        "plugin action dispatch failed"
+                    );
+                }
+            }
         }
     }
 
@@ -2301,5 +2491,426 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_action_switch_alternates_states_per_key_slot() {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage};
+
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "Alpha", None), sound(2, "Beta", None)],
+            Vec::new(),
+        );
+        let id_a = state.sounds[0].id;
+        let id_b = state.sounds[1].id;
+
+        connect_mock_deck(&mut state, "mk2-sw");
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            0,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::MultiActionSwitch {
+                    state_a: vec![
+                        DeckAction::PlaySound {
+                            sound_id: id_a,
+                            routing: None,
+                        },
+                        DeckAction::ToggleMicMute,
+                    ],
+                    state_b: vec![
+                        DeckAction::PlaySound {
+                            sound_id: id_b,
+                            routing: None,
+                        },
+                        DeckAction::ToggleMicMute,
+                    ],
+                },
+            },
+        );
+        keys.insert(
+            1,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::MultiActionSwitch {
+                    state_a: vec![DeckAction::SetRouting(RoutingTarget::MicOnly)],
+                    state_b: vec![DeckAction::SetRouting(RoutingTarget::SpeakersOnly)],
+                },
+            },
+        );
+        state
+            .sync_deck_profile(
+                "mk2-sw",
+                DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Switch".into(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: vec![DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".into(),
+                        keys,
+                        dials: Default::default(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Press 1 on key 0 -> state_a (plays sound 1, mutes mic)
+        state.trigger_deck_key("mk2-sw", 0).unwrap();
+        assert_eq!(state.playback.active_sound_id, Some(id_a));
+        assert!(state.mic_muted);
+
+        // Press 1 on key 1 -> independent toggle state (state_a -> MicOnly)
+        state.trigger_deck_key("mk2-sw", 1).unwrap();
+        assert_eq!(state.routing, RoutingTarget::MicOnly);
+
+        // Press 2 on key 0 -> state_b (plays sound 2, unmutes mic)
+        state.trigger_deck_key("mk2-sw", 0).unwrap();
+        assert_eq!(state.playback.active_sound_id, Some(id_b));
+        assert!(!state.mic_muted);
+
+        // Press 3 on key 0 -> back to state_a
+        state.trigger_deck_key("mk2-sw", 0).unwrap();
+        assert_eq!(state.playback.active_sound_id, Some(id_a));
+        assert!(state.mic_muted);
+
+        // Press 2 on key 1 -> state_b (SpeakersOnly)
+        state.trigger_deck_key("mk2-sw", 1).unwrap();
+        assert_eq!(state.routing, RoutingTarget::SpeakersOnly);
+    }
+
+    #[test]
+    fn random_action_executes_a_valid_sub_action() {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage};
+
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![
+                sound(1, "One", None),
+                sound(2, "Two", None),
+                sound(3, "Three", None),
+            ],
+            Vec::new(),
+        );
+        let ids: Vec<SoundId> = state.sounds.iter().map(|s| s.id).collect();
+        connect_mock_deck(&mut state, "mk2-rand");
+
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            0,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::RandomAction {
+                    actions: ids
+                        .iter()
+                        .map(|&sound_id| DeckAction::PlaySound {
+                            sound_id,
+                            routing: None,
+                        })
+                        .collect(),
+                },
+            },
+        );
+        keys.insert(
+            1,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::RandomAction {
+                    actions: Vec::new(),
+                },
+            },
+        );
+        state
+            .sync_deck_profile(
+                "mk2-rand",
+                DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Random".into(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: vec![DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".into(),
+                        keys,
+                        dials: Default::default(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Empty random action is a safe no-op.
+        state.trigger_deck_key("mk2-rand", 1).unwrap();
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+
+        // Non-empty random action picks one of the configured sounds.
+        for _ in 0..10 {
+            state.trigger_deck_key("mk2-rand", 0).unwrap();
+            assert_eq!(state.playback.status, PlayStatus::Playing);
+            let active = state.playback.active_sound_id.unwrap();
+            assert!(ids.contains(&active), "unexpected sound id: {active:?}");
+        }
+    }
+
+    #[test]
+    fn set_brightness_and_sleep_deck_blank_and_wake_on_next_press() {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage};
+        use deckpad_streamdeck::MemoryTransport;
+        use deckpad_streamdeck::manager::ConnectedDeck;
+
+        let mut state = DaemonState::default();
+        let transport = MemoryTransport::new();
+        let probe = transport.clone();
+
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            0,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::SetBrightness { percent: 65 },
+            },
+        );
+        keys.insert(
+            1,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::SleepDeck,
+            },
+        );
+        keys.insert(
+            2,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::ToggleMicMute,
+            },
+        );
+        state
+            .decks
+            .connect_deck(
+                ConnectedDeck {
+                    id: "mk2-sleep".into(),
+                    serial: None,
+                    kind: DeckDeviceKind::ElgatoMk2,
+                    active_page: 0,
+                },
+                Box::new(transport),
+                DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Sleep".into(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: vec![DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".into(),
+                        keys,
+                        dials: Default::default(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Key 0 sets brightness to 65%.
+        state.trigger_deck_key("mk2-sleep", 0).unwrap();
+        assert_eq!(state.deck_brightness.get("mk2-sleep"), Some(&65));
+        assert!(!state.is_deck_sleeping("mk2-sleep"));
+        let features = probe.take_written_feature_reports();
+        assert!(features.iter().any(|r| r.len() >= 3 && r[0] == 0x03 && r[1] == 0x08 && r[2] == 65));
+
+        // Key 1 puts the deck to sleep (brightness 0) and remembers 65%.
+        state.trigger_deck_key("mk2-sleep", 1).unwrap();
+        assert!(state.is_deck_sleeping("mk2-sleep"));
+        assert_eq!(state.deck_brightness.get("mk2-sleep"), Some(&0));
+        let features = probe.take_written_feature_reports();
+        assert!(features.iter().any(|r| r.len() >= 3 && r[0] == 0x03 && r[1] == 0x08 && r[2] == 0));
+
+        // KeyRelease of the sleep key must NOT wake the deck.
+        state
+            .handle_deck_input("mk2-sleep", DeckInput::KeyRelease { key_index: 1 })
+            .unwrap();
+        assert!(state.is_deck_sleeping("mk2-sleep"));
+
+        // Next KeyPress wakes the deck back to 65% and swallows key 2's ToggleMicMute action.
+        assert!(!state.mic_muted);
+        let wake_events = state
+            .handle_deck_input("mk2-sleep", DeckInput::KeyPress { key_index: 2 })
+            .unwrap();
+        assert!(wake_events.is_empty());
+        assert!(!state.is_deck_sleeping("mk2-sleep"));
+        assert_eq!(state.deck_brightness.get("mk2-sleep"), Some(&65));
+        assert!(!state.mic_muted, "wake press must not fire key action");
+        let features = probe.take_written_feature_reports();
+        assert!(features.iter().any(|r| r.len() >= 3 && r[0] == 0x03 && r[1] == 0x08 && r[2] == 65));
+
+        // Subsequent press on key 2 executes normally.
+        state.trigger_deck_key("mk2-sleep", 2).unwrap();
+        assert!(state.mic_muted);
+    }
+
+    #[test]
+    fn stream_deck_plus_dials_and_touch_tap_execute_active_page_bindings() {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage};
+        use deckpad_streamdeck::MemoryTransport;
+        use deckpad_streamdeck::manager::ConnectedDeck;
+
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "Airhorn", None)],
+            Vec::new(),
+        );
+        let sound_id = state.sounds[0].id;
+        state.set_master_volume_db(-10.0);
+
+        let mut dials = std::collections::BTreeMap::new();
+        dials.insert(
+            0,
+            DialBinding {
+                label: "Volume".into(),
+                turn_cw: Some(Box::new(DeckAction::AdjustVolume { delta_db: 2.0 })),
+                turn_ccw: Some(Box::new(DeckAction::AdjustVolume { delta_db: -2.0 })),
+                press: Some(Box::new(DeckAction::ToggleMicMute)),
+                touch_tap: Some(Box::new(DeckAction::PlaySound {
+                    sound_id,
+                    routing: None,
+                })),
+            },
+        );
+        dials.insert(
+            3,
+            DialBinding {
+                label: "Stop".into(),
+                turn_cw: None,
+                turn_ccw: None,
+                press: None,
+                touch_tap: Some(Box::new(DeckAction::StopAll)),
+            },
+        );
+
+        state
+            .decks
+            .connect_deck(
+                ConnectedDeck {
+                    id: "plus-1".into(),
+                    serial: None,
+                    kind: DeckDeviceKind::ElgatoPlus,
+                    active_page: 0,
+                },
+                Box::new(MemoryTransport::new()),
+                DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Plus".into(),
+                    device_kind: DeckDeviceKind::ElgatoPlus,
+                    pages: vec![DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".into(),
+                        keys: Default::default(),
+                        dials,
+                    }],
+                },
+            )
+            .unwrap();
+
+        // Rotate dial 0 CW by +2 detents -> +4.0 dB
+        state
+            .handle_deck_input(
+                "plus-1",
+                DeckInput::DialRotate {
+                    dial_index: 0,
+                    delta: 2,
+                },
+            )
+            .unwrap();
+        assert!((state.master_volume_db - (-6.0)).abs() < 1e-4);
+
+        // Rotate dial 0 CCW by -1 detent -> -2.0 dB
+        state
+            .handle_deck_input(
+                "plus-1",
+                DeckInput::DialRotate {
+                    dial_index: 0,
+                    delta: -1,
+                },
+            )
+            .unwrap();
+        assert!((state.master_volume_db - (-8.0)).abs() < 1e-4);
+
+        // Press dial 0 -> ToggleMicMute
+        assert!(!state.mic_muted);
+        state
+            .handle_deck_input("plus-1", DeckInput::DialPress { dial_index: 0 })
+            .unwrap();
+        assert!(state.mic_muted);
+
+        // Touch tap in dial 0 zone (x=100 in 0..200) -> PlaySound
+        state
+            .handle_deck_input(
+                "plus-1",
+                DeckInput::TouchTap {
+                    x: 100,
+                    y: 50,
+                    long: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.playback.status, PlayStatus::Playing);
+        assert_eq!(state.playback.active_sound_id, Some(sound_id));
+
+        // Touch tap in dial 3 zone (x=720 in 600..800) -> StopAll
+        state
+            .handle_deck_input(
+                "plus-1",
+                DeckInput::TouchTap {
+                    x: 720,
+                    y: 50,
+                    long: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.playback.status, PlayStatus::Stopped);
+    }
+
+    #[test]
+    fn plugin_action_key_forwards_trigger_to_attached_plugin_runtime() {
+        use crate::plugin_bridge::MockPluginRuntime;
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage};
+
+        let mut state = DaemonState::default();
+        let mock = MockPluginRuntime::new();
+        state.set_plugin_runtime(Box::new(mock.clone()));
+        connect_mock_deck(&mut state, "mk2-plug");
+
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            3,
+            DeckKey {
+                visual: KeyVisual::default(),
+                action: DeckAction::PluginAction {
+                    uuid: "com.elgato.wavelink.mute".into(),
+                    name: "Wave Link Mute".into(),
+                    settings: serde_json::json!({ "channel": "Game" }),
+                },
+            },
+        );
+        state
+            .sync_deck_profile(
+                "mk2-plug",
+                DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Plugins".into(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: vec![DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".into(),
+                        keys,
+                        dials: Default::default(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        state.trigger_deck_key("mk2-plug", 3).unwrap();
+        let triggered = mock.triggered_actions();
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].action_uuid, "com.elgato.wavelink.mute");
+        assert_eq!(triggered[0].context, "mk2-plug:0:3");
+        assert_eq!(triggered[0].settings, serde_json::json!({ "channel": "Game" }));
+        assert!(!triggered[0].is_key_up);
     }
 }
