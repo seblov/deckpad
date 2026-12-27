@@ -1,12 +1,14 @@
-//! Stream Deck tab: physical deck selector, Elgato conflict notice, key grid, inspector.
+//! Stream Deck tab: physical deck selector, page/folder bar, key grid, Plus touchstrip/dials,
+//! Neo infobar, Plugins & Action Catalog panel, and Key/Dial Inspector.
 
 use super::{field_label, secondary_text, section_heading};
 use crate::app::{
     DeckModel, DeckPadApp, KEY_COLOR_PRESETS, action_summary, default_sound_color_hex, key_color,
     lighten, normalize_hex, parse_hex_color, truncate_label, wrap_label,
 };
+use crate::plugin_panel::status_badge;
 use crate::theme::{self, ButtonKind, colors};
-use deckpad_core::deck::{DeckAction, MediaKey};
+use deckpad_core::deck::{DeckAction, DialBinding, MediaKey, ObsAction};
 use deckpad_core::ipc::PhysicalDeckInfo;
 use deckpad_core::sound::RoutingTarget;
 use eframe::egui::{
@@ -65,12 +67,46 @@ impl DeckPadApp {
                     .fill(colors::PAGE)
                     .inner_margin(Margin::symmetric(16, 12)),
             )
-            .show(ui, |ui| self.ui_key_inspector(ui));
+            .show(ui, |ui| {
+                if let Some(dial_index) = self.selected_dial
+                    && self.selected_deck_has_dials()
+                {
+                    self.ui_dial_inspector(ui, dial_index);
+                } else {
+                    self.ui_key_inspector(ui);
+                }
+            });
         ui.painter().vline(
             inspector.response.rect.left() + 0.5,
             inspector.response.rect.y_range(),
             Stroke::new(1.0, colors::HAIRLINE),
         );
+
+        if self.plugin_panel.open {
+            let mut emitted = None;
+            let connected = self.ipc.is_connected();
+            let selected_key = self.selected_key;
+            let catalog = egui::Panel::bottom("plugin_catalog_panel")
+                .exact_size(240.0)
+                .resizable(true)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(colors::PAGE)
+                        .inner_margin(Margin::symmetric(16, 10)),
+                )
+                .show(ui, |ui| {
+                    emitted = self.plugin_panel.ui(ui, connected, selected_key);
+                });
+            ui.painter().hline(
+                catalog.response.rect.x_range(),
+                catalog.response.rect.top() + 0.5,
+                Stroke::new(1.0, colors::HAIRLINE),
+            );
+            if let Some(action) = emitted {
+                self.handle_plugin_panel_action(action);
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -98,7 +134,7 @@ impl DeckPadApp {
             let selected_physical = self.selected_physical_deck.clone();
             egui::ComboBox::from_id_salt("deck_selector")
                 .selected_text(selected_text)
-                .width(420.0)
+                .width(380.0)
                 .show_ui(ui, |ui| {
                     let virtual_rows = self.deck_model.grid_size().0;
                     let virtual_cols = self.deck_model.grid_size().1;
@@ -127,6 +163,22 @@ impl DeckPadApp {
             }
             if theme::button(ui, "Export .sdProfile", ButtonKind::Ghost, true).clicked() {
                 self.export_elgato_profile_dialog();
+            }
+            let plugins_label = format!(
+                "Plugins ({}){}",
+                self.plugin_panel.plugins.len(),
+                if self.plugin_panel.open { " ▾" } else { " ▸" }
+            );
+            let plugins_kind = if self.plugin_panel.open {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            };
+            if theme::button(ui, &plugins_label, plugins_kind, true).clicked() {
+                self.plugin_panel.open = !self.plugin_panel.open;
+                if self.plugin_panel.open && !self.plugin_panel.loaded {
+                    self.refresh_plugins(false);
+                }
             }
         });
 
@@ -203,11 +255,19 @@ impl DeckPadApp {
     fn ui_deck_grid(&mut self, ui: &mut egui::Ui) {
         let (rows, cols) = self.selected_deck_grid();
         let (rows, cols) = (usize::from(rows), usize::from(cols));
+        self.sync_page_name_draft();
         let pages = self.page_names();
         let active_page = self.current_page_index();
         let mut goto_page: Option<usize> = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+        let mut goto_crumb: Option<usize> = None;
+        let mut add_page = false;
+        let mut add_folder = false;
+        let mut delete_page = false;
+        let mut rename_to: Option<String> = None;
+
+        // Page & Folder Management Bar
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             section_heading(ui, "Deck keys");
             ui.label(
                 RichText::new(format!("{rows}×{cols} · {} keys", rows * cols))
@@ -215,29 +275,14 @@ impl DeckPadApp {
                     .color(colors::TEXT_SECONDARY),
             );
             if !pages.is_empty() {
-                ui.add_space(8.0);
-                if active_page > 0 {
-                    if theme::button(ui, "← Back", ButtonKind::Ghost, true).clicked() {
-                        goto_page = Some(0);
-                    }
-                    let current_name = pages
-                        .get(active_page)
-                        .map(|name| truncate_label(name, 28))
-                        .unwrap_or_default();
-                    ui.label(
-                        RichText::new(format!("Page 1 › {current_name}"))
-                            .small()
-                            .color(colors::TEXT_SECONDARY),
-                    );
-                }
-                field_label(ui, "Page / Folder");
+                ui.add_space(4.0);
                 let selected_text = pages
                     .get(active_page)
                     .map(|name| format!("Page {} · {name}", active_page + 1))
                     .unwrap_or_else(|| "Page 1".into());
                 egui::ComboBox::from_id_salt("deck_page_selector")
                     .selected_text(selected_text)
-                    .width(180.0)
+                    .width(160.0)
                     .show_ui(ui, |ui| {
                         for (index, name) in pages.iter().enumerate() {
                             if ui
@@ -252,11 +297,82 @@ impl DeckPadApp {
                             }
                         }
                     });
+                if theme::button(ui, "+ Page", ButtonKind::Secondary, true).clicked() {
+                    add_page = true;
+                }
+                if theme::button(ui, "+ Folder", ButtonKind::Secondary, true).clicked() {
+                    add_folder = true;
+                }
+                if theme::text_input(ui, &mut self.inspector_page_name, "Rename page", 110.0)
+                    .changed()
+                {
+                    rename_to = Some(self.inspector_page_name.clone());
+                }
+                if theme::button(ui, "Delete Page", ButtonKind::Ghost, pages.len() > 1).clicked() {
+                    delete_page = true;
+                }
             }
         });
-        if let Some(page_index) = goto_page {
+
+        // Clickable folder breadcrumbs when inside a sub-page or folder
+        let breadcrumbs = self.folder_breadcrumbs.clone();
+        if breadcrumbs.len() > 1 || active_page > 0 {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                if theme::button(ui, "← Back", ButtonKind::Ghost, true).clicked() {
+                    if breadcrumbs.len() > 1 {
+                        goto_crumb = Some(breadcrumbs.len() - 2);
+                    } else {
+                        goto_page = Some(0);
+                    }
+                }
+                let trail: Vec<usize> = if breadcrumbs.len() > 1 {
+                    breadcrumbs
+                } else {
+                    vec![0, active_page]
+                };
+                for (pos, &page_idx) in trail.iter().enumerate() {
+                    if pos > 0 {
+                        ui.label(RichText::new("›").small().color(colors::TEXT_SECONDARY));
+                    }
+                    let crumb_name = pages
+                        .get(page_idx)
+                        .map(|n| truncate_label(n, 22))
+                        .unwrap_or_else(|| format!("Page {}", page_idx + 1));
+                    let is_last = pos + 1 == trail.len();
+                    if is_last {
+                        ui.label(
+                            RichText::new(crumb_name)
+                                .font(theme::bold_font(12.0))
+                                .color(colors::TEXT),
+                        );
+                    } else if theme::button(ui, &crumb_name, ButtonKind::Ghost, true).clicked() {
+                        if pos < self.folder_breadcrumbs.len() {
+                            goto_crumb = Some(pos);
+                        } else {
+                            goto_page = Some(page_idx);
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(name) = rename_to {
+            self.rename_current_page(&name);
+        }
+        if add_page {
+            self.add_deck_page();
+        } else if add_folder {
+            self.add_deck_folder(None);
+        } else if delete_page {
+            self.delete_current_page();
+        } else if let Some(crumb_pos) = goto_crumb {
+            self.navigate_to_breadcrumb(crumb_pos);
+        } else if let Some(page_index) = goto_page {
             self.select_deck_page(page_index);
         }
+
         ui.add_space(12.0);
         if rows == 0 || cols == 0 {
             secondary_text(ui, "This deck reports no keys.");
@@ -275,6 +391,8 @@ impl DeckPadApp {
             .selected_physical_deck
             .clone()
             .unwrap_or_else(|| "virtual".into());
+        let has_dials = self.selected_deck_has_dials();
+        let has_infobar = self.selected_deck_has_infobar();
 
         ScrollArea::vertical()
             .id_salt("deck_grid_scroll")
@@ -311,13 +429,14 @@ impl DeckPadApp {
                                 let icon_path = key
                                     .as_ref()
                                     .and_then(|binding| binding.visual.icon_path.clone());
-                                let nav_target = key.as_ref().and_then(|binding| match &binding.action {
-                                    DeckAction::SwitchPage { page_index } => Some(*page_index),
-                                    DeckAction::OpenFolder { folder_id } => {
-                                        self.page_index_for_folder(*folder_id)
-                                    }
-                                    _ => None,
-                                });
+                                let nav_target =
+                                    key.as_ref().and_then(|binding| match &binding.action {
+                                        DeckAction::SwitchPage { page_index } => Some(*page_index),
+                                        DeckAction::OpenFolder { folder_id } => {
+                                            self.page_index_for_folder(*folder_id)
+                                        }
+                                        _ => None,
+                                    });
                                 let tooltip = match &key {
                                     Some(binding) => format!(
                                         "Key {}: {} ({})",
@@ -347,7 +466,11 @@ impl DeckPadApp {
                                 };
                                 {
                                     let painter = ui.painter();
-                                    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
+                                    painter.rect_filled(
+                                        rect,
+                                        CornerRadius::same(theme::RADIUS),
+                                        fill,
+                                    );
                                     if selected {
                                         painter.rect_stroke(
                                             rect,
@@ -478,6 +601,14 @@ impl DeckPadApp {
                             ui.end_row();
                         }
                     });
+
+                if has_dials {
+                    ui.add_space(16.0);
+                    self.ui_plus_touchstrip_and_dials(ui);
+                } else if has_infobar {
+                    ui.add_space(16.0);
+                    self.ui_neo_infobar(ui);
+                }
             });
 
         if let Some(page_index) = double_clicked_page {
@@ -485,6 +616,277 @@ impl DeckPadApp {
         } else if let Some(key_index) = clicked {
             self.press_selected_deck_key(key_index);
         }
+    }
+
+    fn ui_plus_touchstrip_and_dials(&mut self, ui: &mut egui::Ui) {
+        section_heading(ui, "Touchstrip & 4 Rotary Dials");
+        ui.add_space(6.0);
+
+        let mut dial_event: Option<(usize, DialUiEvent)> = None;
+
+        // Touchstrip (4 interactive LCD segments)
+        egui::Frame::new()
+            .fill(colors::RAISED)
+            .stroke(Stroke::new(1.0, colors::HAIRLINE))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                let seg_w = ((ui.available_width() - 24.0) / 4.0).clamp(80.0, 170.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                    for dial_idx in 0..4 {
+                        let binding = self.selected_dial_binding(dial_idx);
+                        let is_selected = self.selected_dial == Some(dial_idx);
+                        let label = if binding.label.trim().is_empty() {
+                            format!("Dial {}", dial_idx + 1)
+                        } else {
+                            truncate_label(&binding.label, 14)
+                        };
+                        let tap_hint = binding
+                            .touch_tap
+                            .as_deref()
+                            .map(action_summary)
+                            .unwrap_or_else(|| "Tap to select".into());
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(seg_w, 38.0), Sense::click());
+                        let fill = if is_selected {
+                            colors::ACTIVE
+                        } else if response.hovered() {
+                            colors::INTERACTIVE
+                        } else {
+                            colors::PAGE
+                        };
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(4), fill);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(
+                                if is_selected { 1.5 } else { 1.0 },
+                                if is_selected {
+                                    colors::ACCENT
+                                } else {
+                                    colors::HAIRLINE
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.top() + 12.0),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(11.5),
+                            colors::TEXT,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.bottom() - 10.0),
+                            Align2::CENTER_CENTER,
+                            truncate_label(&tap_hint, 16),
+                            FontId::proportional(9.5),
+                            colors::TEXT_SECONDARY,
+                        );
+                        if response.clicked() {
+                            dial_event = Some((dial_idx, DialUiEvent::TouchTap));
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        // 4 Rotary Encoder controls
+        let card_w = ((ui.available_width() - 24.0) / 4.0).clamp(110.0, 180.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            for dial_idx in 0..4 {
+                let binding = self.selected_dial_binding(dial_idx);
+                let is_selected = self.selected_dial == Some(dial_idx);
+                let title = if binding.label.trim().is_empty() {
+                    format!("Dial {}", dial_idx + 1)
+                } else {
+                    truncate_label(&binding.label, 14)
+                };
+                egui::Frame::new()
+                    .fill(if is_selected {
+                        colors::ACTIVE
+                    } else {
+                        colors::RAISED
+                    })
+                    .stroke(Stroke::new(
+                        if is_selected { 1.5 } else { 1.0 },
+                        if is_selected {
+                            colors::ACCENT
+                        } else {
+                            colors::HAIRLINE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(theme::RADIUS))
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 16.0);
+                        ui.vertical_centered(|ui| {
+                            if theme::button(ui, &title, ButtonKind::Ghost, true).clicked() {
+                                dial_event = Some((dial_idx, DialUiEvent::Select));
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                                if theme::button(ui, "-", ButtonKind::Secondary, true)
+                                    .on_hover_text("Turn CCW")
+                                    .clicked()
+                                {
+                                    dial_event = Some((dial_idx, DialUiEvent::Ccw));
+                                }
+                                if theme::button(ui, "Press", ButtonKind::Secondary, true)
+                                    .on_hover_text("Press Dial")
+                                    .clicked()
+                                {
+                                    dial_event = Some((dial_idx, DialUiEvent::Press));
+                                }
+                                if theme::button(ui, "+", ButtonKind::Secondary, true)
+                                    .on_hover_text("Turn CW")
+                                    .clicked()
+                                {
+                                    dial_event = Some((dial_idx, DialUiEvent::Cw));
+                                }
+                            });
+                        });
+                    });
+            }
+        });
+
+        if let Some((dial_idx, ev)) = dial_event {
+            match ev {
+                DialUiEvent::Select => self.select_dial(Some(dial_idx)),
+                DialUiEvent::Ccw => self.trigger_dial_ccw(dial_idx),
+                DialUiEvent::Press => self.trigger_dial_press(dial_idx),
+                DialUiEvent::Cw => self.trigger_dial_cw(dial_idx),
+                DialUiEvent::TouchTap => self.trigger_dial_touch_tap(dial_idx),
+            }
+        }
+    }
+
+    fn ui_neo_infobar(&mut self, ui: &mut egui::Ui) {
+        let pages = self.page_names();
+        let active_page = self.current_page_index();
+        let page_title = pages
+            .get(active_page)
+            .cloned()
+            .unwrap_or_else(|| "Main".into());
+        section_heading(ui, "Stream Deck Neo Infobar");
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(colors::RAISED)
+            .stroke(Stroke::new(1.0, colors::HAIRLINE))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
+                    if theme::button(ui, "◀", ButtonKind::Secondary, active_page > 0).clicked() {
+                        self.select_deck_page(active_page.saturating_sub(1));
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Page {} / {} · {}",
+                            active_page + 1,
+                            pages.len().max(1),
+                            page_title
+                        ))
+                        .font(theme::bold_font(12.5))
+                        .color(colors::TEXT),
+                    );
+                    if theme::button(
+                        ui,
+                        "▶",
+                        ButtonKind::Secondary,
+                        active_page + 1 < pages.len(),
+                    )
+                    .clicked()
+                    {
+                        self.select_deck_page(active_page + 1);
+                    }
+                });
+            });
+    }
+
+    fn ui_dial_inspector(&mut self, ui: &mut egui::Ui, dial_index: usize) {
+        ScrollArea::vertical()
+            .id_salt("dial_inspector_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    section_heading(ui, "Dial inspector");
+                    if theme::button(ui, "Keys", ButtonKind::Ghost, true).clicked() {
+                        self.select_dial(None);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Rotary Dial {}", dial_index + 1))
+                        .font(theme::bold_font(13.0))
+                        .color(colors::TEXT),
+                );
+                ui.add_space(10.0);
+
+                let mut binding = self.selected_dial_binding(dial_index);
+                let mut changed = false;
+                let active_page = self.current_page_index();
+                let pages = self.page_names();
+
+                field_label(ui, "Dial label");
+                ui.add_space(4.0);
+                let width = (ui.available_width() - 2.0).max(100.0);
+                if theme::text_input(
+                    ui,
+                    &mut binding.label,
+                    &format!("Dial {}", dial_index + 1),
+                    width,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(12.0);
+
+                type DialSlotAccessor = fn(&mut DialBinding) -> &mut Option<Box<DeckAction>>;
+                let slots: [(&str, &str, DialSlotAccessor); 4] = [
+                    ("Turn CW (+)", "dial_cw_action", |b| &mut b.turn_cw),
+                    ("Turn CCW (-)", "dial_ccw_action", |b| &mut b.turn_ccw),
+                    ("Dial Press", "dial_press_action", |b| &mut b.press),
+                    ("Touchstrip Tap", "dial_tap_action", |b| &mut b.touch_tap),
+                ];
+
+                for (title, salt, accessor) in slots {
+                    field_label(ui, title);
+                    ui.add_space(4.0);
+                    let current = accessor(&mut binding).as_deref().cloned();
+                    if let Some(new_action) = action_dropdown_with_id(
+                        ui,
+                        salt,
+                        active_page,
+                        current.as_ref(),
+                        &pages,
+                    ) {
+                        *accessor(&mut binding) = Some(Box::new(new_action));
+                        changed = true;
+                    }
+                    if accessor(&mut binding).is_some() {
+                        ui.add_space(4.0);
+                        if theme::button(ui, &format!("Clear {title}"), ButtonKind::Ghost, true)
+                            .clicked()
+                        {
+                            *accessor(&mut binding) = None;
+                            changed = true;
+                        }
+                    }
+                    ui.add_space(10.0);
+                }
+
+                if changed {
+                    self.set_dial_binding(dial_index, binding);
+                }
+            });
     }
 
     fn ui_key_inspector(&mut self, ui: &mut egui::Ui) {
@@ -497,7 +899,7 @@ impl DeckPadApp {
                 let Some(key_index) = self.selected_key else {
                     secondary_text(
                         ui,
-                        "Select a key on the deck grid to edit its label, color, and sound binding.",
+                        "Select a key on the deck grid to edit its label, icon, color, and action.",
                     );
                     return;
                 };
@@ -579,10 +981,39 @@ impl DeckPadApp {
                 }
                 ui.add_space(12.0);
 
+                // Custom Key Icon Picker
+                field_label(ui, "Icon (PNG / JPEG / GIF)");
+                ui.add_space(4.0);
+                let current_icon = self
+                    .selected_key_for_page(key_index)
+                    .and_then(|k| k.visual.icon_path);
+                if let Some(path) = &current_icon {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("custom icon");
+                    secondary_text(ui, format!("Current: {fname}"));
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                    if theme::button(ui, "Choose Icon…", ButtonKind::Secondary, true).clicked() {
+                        self.choose_key_icon_dialog(key_index);
+                    }
+                    if theme::button(ui, "Clear Icon", ButtonKind::Ghost, current_icon.is_some())
+                        .clicked()
+                    {
+                        self.set_key_icon(key_index, None);
+                    }
+                });
+                ui.add_space(12.0);
+
                 field_label(ui, "Color");
                 ui.add_space(4.0);
-                let preview = parse_hex_color(&self.inspector_color)
-                    .unwrap_or_else(|| parse_hex_color(default_sound_color_hex(key_index)).unwrap_or(colors::INTERACTIVE));
+                let preview = parse_hex_color(&self.inspector_color).unwrap_or_else(|| {
+                    parse_hex_color(default_sound_color_hex(key_index))
+                        .unwrap_or(colors::INTERACTIVE)
+                });
                 let mut color_changed = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -610,8 +1041,8 @@ impl DeckPadApp {
                             ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(4), color);
-                        let is_selected = normalize_hex(&self.inspector_color).as_deref()
-                            == Some(hex);
+                        let is_selected =
+                            normalize_hex(&self.inspector_color).as_deref() == Some(hex);
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(4),
@@ -642,12 +1073,13 @@ impl DeckPadApp {
 
                 field_label(ui, "Sound binding");
                 ui.add_space(4.0);
-                let selected_sound = match self.selected_key_for_page(key_index).map(|key| key.action) {
-                    Some(DeckAction::PlaySound { sound_id, .. }) => {
-                        self.sound_ids.iter().position(|id| *id == sound_id)
-                    }
-                    _ => None,
-                };
+                let selected_sound =
+                    match self.selected_key_for_page(key_index).map(|key| key.action) {
+                        Some(DeckAction::PlaySound { sound_id, .. }) => {
+                            self.sound_ids.iter().position(|id| *id == sound_id)
+                        }
+                        _ => None,
+                    };
                 if let Some(sound_index) =
                     sound_dropdown(ui, &sounds, selected_sound, "inspector_sound")
                 {
@@ -667,71 +1099,12 @@ impl DeckPadApp {
                 if let Some(action) = self.selected_key_for_page(key_index).map(|key| key.action) {
                     ui.add_space(8.0);
                     let field_width = (ui.available_width() - 2.0).max(100.0);
-                    match action {
-                        DeckAction::SendHotkey { mut chord } => {
-                            field_label(ui, "Hotkey chord (e.g. Ctrl+Shift+M)");
-                            ui.add_space(4.0);
-                            if theme::text_input(ui, &mut chord, "Ctrl+Shift+M", field_width)
-                                .changed()
-                            {
-                                self.set_key_action(key_index, DeckAction::SendHotkey { chord });
-                            }
-                        }
-                        DeckAction::OpenUrl { mut url } => {
-                            field_label(ui, "Website URL");
-                            ui.add_space(4.0);
-                            if theme::text_input(ui, &mut url, "https://...", field_width).changed() {
-                                self.set_key_action(key_index, DeckAction::OpenUrl { url });
-                            }
-                        }
-                        DeckAction::RunCommand { mut program, args } => {
-                            field_label(ui, "App or command path");
-                            ui.add_space(4.0);
-                            if theme::text_input(
-                                ui,
-                                &mut program,
-                                "notepad.exe or /usr/bin/app",
-                                field_width,
-                            )
-                            .changed()
-                            {
-                                self.set_key_action(
-                                    key_index,
-                                    DeckAction::RunCommand { program, args },
-                                );
-                            }
-                        }
-                        DeckAction::TypeText {
-                            mut text,
-                            mut press_enter,
-                        } => {
-                            field_label(ui, "Text to type");
-                            ui.add_space(4.0);
-                            let text_changed =
-                                theme::text_input(ui, &mut text, "Hello world", field_width)
-                                    .changed();
-                            ui.add_space(4.0);
-                            let enter_changed =
-                                theme::checkbox(ui, &mut press_enter, "Press Enter after typing")
-                                    .changed();
-                            if text_changed || enter_changed {
-                                self.set_key_action(
-                                    key_index,
-                                    DeckAction::TypeText { text, press_enter },
-                                );
-                            }
-                        }
-                        DeckAction::PluginAction { uuid, name, .. } => {
-                            secondary_text(
-                                ui,
-                                format!(
-                                    "Preserved Elgato plugin: {name} ({uuid}). Safe across .sdProfile export."
-                                ),
-                            );
-                        }
-                        _ => {}
-                    }
-                    let folder_target = match self.selected_key_for_page(key_index).map(|key| key.action) {
+                    self.ui_action_inline_editor(ui, key_index, action, field_width);
+
+                    let folder_target = match self
+                        .selected_key_for_page(key_index)
+                        .map(|key| key.action)
+                    {
                         Some(DeckAction::SwitchPage { page_index }) => Some(page_index),
                         Some(DeckAction::OpenFolder { folder_id }) => {
                             self.page_index_for_folder(folder_id)
@@ -756,13 +1129,544 @@ impl DeckPadApp {
                 }
                 if physical {
                     ui.add_space(12.0);
-                    if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true).clicked()
+                    if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true)
+                        .clicked()
                     {
                         self.save_and_upload_selected_key();
                     }
                 }
             });
     }
+
+    fn ui_action_inline_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        key_index: usize,
+        action: DeckAction,
+        field_width: f32,
+    ) {
+        match action {
+            DeckAction::SendHotkey { mut chord } => {
+                field_label(ui, "Hotkey chord (e.g. Ctrl+Shift+M)");
+                ui.add_space(4.0);
+                if theme::text_input(ui, &mut chord, "Ctrl+Shift+M", field_width).changed() {
+                    self.set_key_action(key_index, DeckAction::SendHotkey { chord });
+                }
+            }
+            DeckAction::OpenUrl { mut url } => {
+                field_label(ui, "Website URL");
+                ui.add_space(4.0);
+                if theme::text_input(ui, &mut url, "https://...", field_width).changed() {
+                    self.set_key_action(key_index, DeckAction::OpenUrl { url });
+                }
+            }
+            DeckAction::RunCommand { mut program, args } => {
+                field_label(ui, "App or command path");
+                ui.add_space(4.0);
+                if theme::text_input(
+                    ui,
+                    &mut program,
+                    "notepad.exe or /usr/bin/app",
+                    field_width,
+                )
+                .changed()
+                {
+                    self.set_key_action(key_index, DeckAction::RunCommand { program, args });
+                }
+            }
+            DeckAction::TypeText {
+                mut text,
+                mut press_enter,
+            } => {
+                field_label(ui, "Text to type");
+                ui.add_space(4.0);
+                let text_changed =
+                    theme::text_input(ui, &mut text, "Hello world", field_width).changed();
+                ui.add_space(4.0);
+                let enter_changed =
+                    theme::checkbox(ui, &mut press_enter, "Press Enter after typing").changed();
+                if text_changed || enter_changed {
+                    self.set_key_action(key_index, DeckAction::TypeText { text, press_enter });
+                }
+            }
+            DeckAction::Delay { millis } => {
+                field_label(ui, "Delay (milliseconds)");
+                ui.add_space(4.0);
+                let mut draft = millis.to_string();
+                if theme::text_input(ui, &mut draft, "500", 100.0).changed()
+                    && let Ok(parsed) = draft.trim().parse::<u64>()
+                {
+                    self.set_key_action(key_index, DeckAction::Delay { millis: parsed });
+                }
+            }
+            DeckAction::SetBrightness { percent } => {
+                field_label(ui, "Hardware LCD brightness");
+                ui.add_space(4.0);
+                let mut value = f32::from(percent.min(100));
+                ui.horizontal(|ui| {
+                    if theme::slider(ui, &mut value, 0.0..=100.0, (field_width - 48.0).max(80.0))
+                        .changed()
+                    {
+                        self.set_key_action(
+                            key_index,
+                            DeckAction::SetBrightness {
+                                percent: value.round() as u8,
+                            },
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("{}%", value.round() as u8))
+                            .monospace()
+                            .small()
+                            .color(colors::TEXT_SECONDARY),
+                    );
+                });
+            }
+            DeckAction::SleepDeck => {
+                secondary_text(
+                    ui,
+                    "Blanks hardware LCDs until the next physical key press.",
+                );
+            }
+            DeckAction::Obs(obs) => {
+                self.ui_obs_action_editor(ui, key_index, obs, field_width);
+            }
+            DeckAction::MultiAction { actions } => {
+                self.ui_multi_action_steps_editor(
+                    ui,
+                    key_index,
+                    0,
+                    "Sequence steps",
+                    &actions,
+                    field_width,
+                );
+            }
+            DeckAction::RandomAction { actions } => {
+                self.ui_multi_action_steps_editor(
+                    ui,
+                    key_index,
+                    0,
+                    "Random pool (picks 1)",
+                    &actions,
+                    field_width,
+                );
+            }
+            DeckAction::MultiActionSwitch { state_a, state_b } => {
+                self.ui_multi_action_steps_editor(
+                    ui,
+                    key_index,
+                    0,
+                    "State A steps",
+                    &state_a,
+                    field_width,
+                );
+                ui.add_space(8.0);
+                self.ui_multi_action_steps_editor(
+                    ui,
+                    key_index,
+                    1,
+                    "State B steps",
+                    &state_b,
+                    field_width,
+                );
+            }
+            DeckAction::PluginAction { uuid, name, .. } => {
+                self.ui_plugin_action_editor(ui, key_index, &uuid, &name, field_width);
+            }
+            _ => {}
+        }
+    }
+
+    fn ui_obs_action_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        key_index: usize,
+        obs: ObsAction,
+        field_width: f32,
+    ) {
+        field_label(ui, "OBS Studio action");
+        ui.add_space(4.0);
+        let obs_label = match &obs {
+            ObsAction::SwitchScene { .. } => "Switch Scene",
+            ObsAction::ToggleSource { .. } => "Toggle Source",
+            ObsAction::ToggleMute { .. } => "Toggle Mute",
+            ObsAction::ToggleRecord => "Toggle Record",
+            ObsAction::ToggleStream => "Toggle Stream",
+        };
+        let mut next_obs: Option<ObsAction> = None;
+        egui::ComboBox::from_id_salt("obs_action_kind")
+            .selected_text(obs_label)
+            .width(field_width)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(matches!(obs, ObsAction::SwitchScene { .. }), "Switch Scene")
+                    .clicked()
+                {
+                    next_obs = Some(ObsAction::SwitchScene {
+                        scene: String::new(),
+                    });
+                }
+                if ui
+                    .selectable_label(
+                        matches!(obs, ObsAction::ToggleSource { .. }),
+                        "Toggle Source",
+                    )
+                    .clicked()
+                {
+                    next_obs = Some(ObsAction::ToggleSource {
+                        scene: String::new(),
+                        source: String::new(),
+                    });
+                }
+                if ui
+                    .selectable_label(matches!(obs, ObsAction::ToggleMute { .. }), "Toggle Mute")
+                    .clicked()
+                {
+                    next_obs = Some(ObsAction::ToggleMute {
+                        input: String::new(),
+                    });
+                }
+                if ui
+                    .selectable_label(matches!(obs, ObsAction::ToggleRecord), "Toggle Record")
+                    .clicked()
+                {
+                    next_obs = Some(ObsAction::ToggleRecord);
+                }
+                if ui
+                    .selectable_label(matches!(obs, ObsAction::ToggleStream), "Toggle Stream")
+                    .clicked()
+                {
+                    next_obs = Some(ObsAction::ToggleStream);
+                }
+            });
+        if let Some(updated) = next_obs {
+            self.set_key_action(key_index, DeckAction::Obs(updated));
+            return;
+        }
+
+        ui.add_space(6.0);
+        match obs {
+            ObsAction::SwitchScene { mut scene } => {
+                field_label(ui, "Scene name");
+                ui.add_space(4.0);
+                if theme::text_input(ui, &mut scene, "Main Scene", field_width).changed() {
+                    self.set_key_action(key_index, DeckAction::Obs(ObsAction::SwitchScene { scene }));
+                }
+            }
+            ObsAction::ToggleSource {
+                mut scene,
+                mut source,
+            } => {
+                field_label(ui, "Scene name");
+                ui.add_space(4.0);
+                let s1 = theme::text_input(ui, &mut scene, "Main Scene", field_width).changed();
+                ui.add_space(6.0);
+                field_label(ui, "Source name");
+                ui.add_space(4.0);
+                let s2 = theme::text_input(ui, &mut source, "Webcam", field_width).changed();
+                if s1 || s2 {
+                    self.set_key_action(
+                        key_index,
+                        DeckAction::Obs(ObsAction::ToggleSource { scene, source }),
+                    );
+                }
+            }
+            ObsAction::ToggleMute { mut input } => {
+                field_label(ui, "Audio input name");
+                ui.add_space(4.0);
+                if theme::text_input(ui, &mut input, "Mic/Aux", field_width).changed() {
+                    self.set_key_action(key_index, DeckAction::Obs(ObsAction::ToggleMute { input }));
+                }
+            }
+            ObsAction::ToggleRecord => {
+                secondary_text(ui, "Starts or stops OBS recording via OBS WebSocket.");
+            }
+            ObsAction::ToggleStream => {
+                secondary_text(ui, "Starts or stops OBS streaming via OBS WebSocket.");
+            }
+        }
+    }
+
+    fn ui_multi_action_steps_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        key_index: usize,
+        branch: usize,
+        heading: &str,
+        steps: &[DeckAction],
+        field_width: f32,
+    ) {
+        field_label(ui, &format!("{heading} ({})", steps.len()));
+        ui.add_space(4.0);
+
+        let mut remove_idx: Option<usize> = None;
+        let mut move_req: Option<(usize, isize)> = None;
+        let mut update_req: Option<(usize, DeckAction)> = None;
+
+        for (idx, step) in steps.iter().enumerate() {
+            egui::Frame::new()
+                .fill(colors::RAISED)
+                .stroke(Stroke::new(1.0, colors::HAIRLINE))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                        ui.label(
+                            RichText::new(format!("{}.", idx + 1))
+                                .small()
+                                .color(colors::TEXT_SECONDARY),
+                        );
+                        ui.label(
+                            RichText::new(truncate_label(&action_summary(step), 18))
+                                .small()
+                                .color(colors::TEXT),
+                        );
+                        if theme::button(ui, "↑", ButtonKind::Ghost, idx > 0).clicked() {
+                            move_req = Some((idx, -1));
+                        }
+                        if theme::button(ui, "↓", ButtonKind::Ghost, idx + 1 < steps.len())
+                            .clicked()
+                        {
+                            move_req = Some((idx, 1));
+                        }
+                        if theme::button(ui, "×", ButtonKind::Ghost, true).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                    match step {
+                        DeckAction::Delay { millis } => {
+                            let mut ms = millis.to_string();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("ms:").small().color(colors::TEXT_SECONDARY));
+                                if theme::text_input(ui, &mut ms, "500", 72.0).changed()
+                                    && let Ok(parsed) = ms.trim().parse::<u64>()
+                                {
+                                    update_req = Some((idx, DeckAction::Delay { millis: parsed }));
+                                }
+                            });
+                        }
+                        DeckAction::SendHotkey { chord } => {
+                            let mut draft = chord.clone();
+                            if theme::text_input(
+                                ui,
+                                &mut draft,
+                                "Ctrl+Shift+M",
+                                (field_width - 24.0).max(80.0),
+                            )
+                            .changed()
+                            {
+                                update_req = Some((idx, DeckAction::SendHotkey { chord: draft }));
+                            }
+                        }
+                        DeckAction::OpenUrl { url } => {
+                            let mut draft = url.clone();
+                            if theme::text_input(
+                                ui,
+                                &mut draft,
+                                "https://...",
+                                (field_width - 24.0).max(80.0),
+                            )
+                            .changed()
+                            {
+                                update_req = Some((idx, DeckAction::OpenUrl { url: draft }));
+                            }
+                        }
+                        DeckAction::TypeText { text, press_enter } => {
+                            let mut draft = text.clone();
+                            if theme::text_input(
+                                ui,
+                                &mut draft,
+                                "Text...",
+                                (field_width - 24.0).max(80.0),
+                            )
+                            .changed()
+                            {
+                                update_req = Some((
+                                    idx,
+                                    DeckAction::TypeText {
+                                        text: draft,
+                                        press_enter: *press_enter,
+                                    },
+                                ));
+                            }
+                        }
+                        DeckAction::Obs(ObsAction::SwitchScene { scene }) => {
+                            let mut draft = scene.clone();
+                            if theme::text_input(
+                                ui,
+                                &mut draft,
+                                "OBS Scene",
+                                (field_width - 24.0).max(80.0),
+                            )
+                            .changed()
+                            {
+                                update_req = Some((
+                                    idx,
+                                    DeckAction::Obs(ObsAction::SwitchScene { scene: draft }),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        let default_sound_id = self
+            .selected_sound
+            .and_then(|idx| self.sound_ids.get(idx).copied())
+            .or_else(|| self.sound_ids.first().copied());
+        let mut add_step: Option<DeckAction> = None;
+        egui::ComboBox::from_id_salt(("multi_add_step", key_index, branch))
+            .selected_text("+ Add Step…")
+            .width(field_width)
+            .show_ui(ui, |ui| {
+                if let Some(sound_id) = default_sound_id
+                    && ui.selectable_label(false, "Play Sound").clicked()
+                {
+                    add_step = Some(DeckAction::PlaySound {
+                        sound_id,
+                        routing: None,
+                    });
+                }
+                if ui.selectable_label(false, "Delay (500 ms)").clicked() {
+                    add_step = Some(DeckAction::Delay { millis: 500 });
+                }
+                if ui.selectable_label(false, "Send Hotkey").clicked() {
+                    add_step = Some(DeckAction::SendHotkey {
+                        chord: "Ctrl+Shift+M".into(),
+                    });
+                }
+                if ui.selectable_label(false, "Open URL").clicked() {
+                    add_step = Some(DeckAction::OpenUrl {
+                        url: "https://".into(),
+                    });
+                }
+                if ui.selectable_label(false, "Type Text").clicked() {
+                    add_step = Some(DeckAction::TypeText {
+                        text: String::new(),
+                        press_enter: false,
+                    });
+                }
+                if ui.selectable_label(false, "Stop All").clicked() {
+                    add_step = Some(DeckAction::StopAll);
+                }
+                if ui.selectable_label(false, "Toggle Mic Mute").clicked() {
+                    add_step = Some(DeckAction::ToggleMicMute);
+                }
+                if ui.selectable_label(false, "OBS: Switch Scene").clicked() {
+                    add_step = Some(DeckAction::Obs(ObsAction::SwitchScene {
+                        scene: String::new(),
+                    }));
+                }
+            });
+
+        if let Some(step) = add_step {
+            self.multi_action_add_step(key_index, branch, step);
+        } else if let Some(idx) = remove_idx {
+            self.multi_action_remove_step(key_index, branch, idx);
+        } else if let Some((idx, delta)) = move_req {
+            self.multi_action_move_step(key_index, branch, idx, delta);
+        } else if let Some((idx, step)) = update_req {
+            self.multi_action_update_step(key_index, branch, idx, step);
+        }
+    }
+
+    fn ui_plugin_action_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        key_index: usize,
+        uuid: &str,
+        name: &str,
+        field_width: f32,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(name)
+                    .font(theme::bold_font(12.5))
+                    .color(colors::TEXT),
+            );
+            let (badge_text, badge_color) =
+                match self.plugin_panel.plugin_for_action_uuid(uuid) {
+                    Some(plugin) => status_badge(plugin),
+                    None => ("Not Installed", colors::TEXT_SECONDARY),
+                };
+            ui.label(RichText::new(badge_text).small().color(badge_color));
+        });
+        ui.label(
+            RichText::new(uuid)
+                .monospace()
+                .small()
+                .color(colors::TEXT_SECONDARY),
+        );
+        ui.add_space(6.0);
+
+        field_label(ui, "Action Settings (JSON)");
+        ui.add_space(4.0);
+        let edit_resp = egui::Frame::new()
+            .fill(colors::INTERACTIVE)
+            .stroke(Stroke::new(
+                1.0,
+                if self.inspector_plugin_settings_error.is_some() {
+                    colors::ERROR
+                } else {
+                    colors::HAIRLINE
+                },
+            ))
+            .corner_radius(CornerRadius::same(theme::RADIUS))
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.inspector_plugin_settings)
+                        .code_editor()
+                        .desired_rows(4)
+                        .desired_width(field_width - 14.0)
+                        .frame(egui::Frame::NONE),
+                )
+            })
+            .inner;
+        if edit_resp.changed() {
+            let raw = self.inspector_plugin_settings.clone();
+            let _ = self.set_plugin_action_settings_json(key_index, &raw);
+        }
+        ui.add_space(4.0);
+        if let Some(err) = &self.inspector_plugin_settings_error {
+            ui.label(
+                RichText::new(format!("Invalid JSON: {err}"))
+                    .small()
+                    .color(colors::ERROR),
+            );
+        } else {
+            ui.label(RichText::new("Valid JSON").small().color(colors::CONNECTED));
+        }
+
+        ui.add_space(8.0);
+        if theme::button(
+            ui,
+            "Test Trigger",
+            ButtonKind::Secondary,
+            self.ipc.is_connected(),
+        )
+        .on_hover_text(if self.ipc.is_connected() {
+            "Send TriggerPluginAction to deckpad-daemon"
+        } else {
+            "Start the DeckPad engine to test plugin triggers"
+        })
+        .clicked()
+        {
+            self.test_trigger_plugin_action(key_index);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DialUiEvent {
+    Select,
+    Ccw,
+    Press,
+    Cw,
+    TouchTap,
 }
 
 fn sound_dropdown(
@@ -795,6 +1699,16 @@ fn sound_dropdown(
 
 fn action_dropdown(
     ui: &mut egui::Ui,
+    active_page: usize,
+    current: Option<&DeckAction>,
+    pages: &[String],
+) -> Option<DeckAction> {
+    action_dropdown_with_id(ui, "inspector_action", active_page, current, pages)
+}
+
+fn action_dropdown_with_id(
+    ui: &mut egui::Ui,
+    id_salt: &str,
     active_page: usize,
     current: Option<&DeckAction>,
     pages: &[String],
@@ -853,6 +1767,7 @@ fn action_dropdown(
                 press_enter: false,
             },
         ),
+        ("System: Delay".into(), DeckAction::Delay { millis: 500 }),
         (
             "Media: Play / Pause".into(),
             DeckAction::MediaControl(MediaKey::PlayPause),
@@ -866,8 +1781,67 @@ fn action_dropdown(
             DeckAction::MediaControl(MediaKey::PrevTrack),
         ),
         (
+            "Media: Volume Up".into(),
+            DeckAction::MediaControl(MediaKey::VolumeUp),
+        ),
+        (
+            "Media: Volume Down".into(),
+            DeckAction::MediaControl(MediaKey::VolumeDown),
+        ),
+        (
             "Media: Mute".into(),
             DeckAction::MediaControl(MediaKey::Mute),
+        ),
+        (
+            "Hardware: Set Brightness".into(),
+            DeckAction::SetBrightness { percent: 80 },
+        ),
+        ("Hardware: Sleep Deck".into(), DeckAction::SleepDeck),
+        (
+            "OBS: Switch Scene".into(),
+            DeckAction::Obs(ObsAction::SwitchScene {
+                scene: String::new(),
+            }),
+        ),
+        (
+            "OBS: Toggle Source".into(),
+            DeckAction::Obs(ObsAction::ToggleSource {
+                scene: String::new(),
+                source: String::new(),
+            }),
+        ),
+        (
+            "OBS: Toggle Mute".into(),
+            DeckAction::Obs(ObsAction::ToggleMute {
+                input: String::new(),
+            }),
+        ),
+        (
+            "OBS: Toggle Record".into(),
+            DeckAction::Obs(ObsAction::ToggleRecord),
+        ),
+        (
+            "OBS: Toggle Stream".into(),
+            DeckAction::Obs(ObsAction::ToggleStream),
+        ),
+        (
+            "Multi-Action (Sequence)".into(),
+            DeckAction::MultiAction {
+                actions: Vec::new(),
+            },
+        ),
+        (
+            "Multi-Action Switch (A / B)".into(),
+            DeckAction::MultiActionSwitch {
+                state_a: Vec::new(),
+                state_b: Vec::new(),
+            },
+        ),
+        (
+            "Random Action".into(),
+            DeckAction::RandomAction {
+                actions: Vec::new(),
+            },
         ),
         ("Back".into(), DeckAction::NavigateBack),
         (
@@ -884,7 +1858,7 @@ fn action_dropdown(
         ));
     }
     let mut chosen = None;
-    egui::ComboBox::from_id_salt("inspector_action")
+    egui::ComboBox::from_id_salt(id_salt)
         .selected_text(selected_text)
         .width(width)
         .show_ui(ui, |ui| {
@@ -958,10 +1932,7 @@ mod tests {
             rects.len()
         );
         for rect in &rects {
-            assert!(
-                rect.top() > 30.0,
-                "key tile overlaps header: {rect:?}"
-            );
+            assert!(rect.top() > 30.0, "key tile overlaps header: {rect:?}");
         }
         let mut xs: Vec<i32> = rects.iter().map(|r| r.center().x.round() as i32).collect();
         xs.sort_unstable();
@@ -1008,5 +1979,42 @@ mod tests {
         };
         render(&ctx, release, &mut app);
         assert_eq!(app.selected_key, Some(0), "clicking the first key selects it");
+    }
+
+    #[test]
+    fn plus_deck_renders_8_keys_and_4_touchstrip_segments() {
+        let mut app = DeckPadApp::new_headless();
+        app.set_deck_model(DeckModel::Plus);
+        assert_eq!(app.selected_deck_grid(), (2, 4));
+        assert!(app.selected_deck_has_dials());
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1000.0, 800.0));
+        let input = RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        render(&ctx, input.clone(), &mut app);
+        render(&ctx, input, &mut app);
+
+        let key_rects: Vec<Rect> = ctx
+            .interactive_rects_last_pass()
+            .into_iter()
+            .filter(|rect| rect.width() >= 44.0 && rect.height() >= 44.0)
+            .collect();
+        assert_eq!(key_rects.len(), 8, "Stream Deck+ has 8 keys (2x4)");
+
+        // Touchstrip segments are 38px tall and >= 80px wide
+        let touch_segments: Vec<Rect> = ctx
+            .interactive_rects_last_pass()
+            .into_iter()
+            .filter(|rect| rect.width() >= 80.0 && (rect.height() - 38.0).abs() < 1.0)
+            .collect();
+        assert_eq!(
+            touch_segments.len(),
+            4,
+            "Stream Deck+ renders 4 touchstrip segments"
+        );
     }
 }
