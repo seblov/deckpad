@@ -4,10 +4,11 @@
 //! `\\.\pipe\deckpad_ipc` on Windows or a Unix domain socket elsewhere.
 
 use crate::remote_control;
-use crate::state::DaemonState;
-use deckpad_audio::{AudioBackend, CpalBackend, DeviceKind};
+use crate::state::{DaemonState, RecordingSource};
+use deckpad_audio::{AudioBackend, CpalBackend, DeviceKind, RecordingFormat};
 use deckpad_core::ipc::{
-    DaemonCommand, DaemonResponse, IpcAudioDevice, IpcError, read_frame, write_frame,
+    DaemonCommand, DaemonResponse, IpcAudioDevice, IpcError, IpcRecordingFormat,
+    IpcRecordingSource, read_frame, write_frame,
 };
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -166,6 +167,43 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
             Ok(()) => DaemonResponse::Ok,
             Err(err) => DaemonResponse::Error(err),
         },
+        DaemonCommand::StartRecording { source, format } => {
+            let source = match source {
+                IpcRecordingSource::Microphone => RecordingSource::Microphone,
+                IpcRecordingSource::Speakers => RecordingSource::Speakers,
+                IpcRecordingSource::Both => RecordingSource::Both,
+            };
+            let format = format.map(|fmt| match fmt {
+                IpcRecordingFormat::Wav => RecordingFormat::Wav,
+                IpcRecordingFormat::Flac => RecordingFormat::Flac,
+            });
+            match state.start_recording(source, format) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error(err.to_string()),
+            }
+        }
+        DaemonCommand::StopRecording {
+            output_path,
+            format,
+            import_to_library,
+            title,
+        } => {
+            let format = format.map(|fmt| match fmt {
+                IpcRecordingFormat::Wav => RecordingFormat::Wav,
+                IpcRecordingFormat::Flac => RecordingFormat::Flac,
+            });
+            match state.stop_recording(output_path, format, import_to_library, title) {
+                Ok(outcome) => DaemonResponse::RecordingStopped {
+                    path: outcome.saved_path,
+                    duration_ms: outcome.clip.duration_ms,
+                    sound_id: outcome.sound_id,
+                },
+                Err(err) => DaemonResponse::Error(err.to_string()),
+            }
+        }
+        DaemonCommand::GetRecordingStatus => {
+            DaemonResponse::RecordingStatus(state.recording_status())
+        }
     }
 }
 
@@ -2020,5 +2058,151 @@ mod tests {
             }
             other => panic!("unexpected response: {other:?}"),
         }
+    }
+
+    #[test]
+    fn ipc_recording_lifecycle_saves_wav_and_flac_and_imports_to_library() {
+        let dir = std::env::temp_dir().join(format!("deckpad-ipc-rec-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let library_path = dir.join("library.json");
+        let wav_path = dir.join("captured.wav");
+        let flac_path = dir.join("captured.flac");
+
+        let mut state = DaemonState::default();
+        state.library_path = Some(library_path.clone());
+
+        // Initially idle
+        let DaemonResponse::RecordingStatus(idle) =
+            dispatch_ipc(&mut state, DaemonCommand::GetRecordingStatus)
+        else {
+            panic!("expected RecordingStatus");
+        };
+        assert!(!idle.is_recording);
+        assert_eq!(idle.source, None);
+        assert_eq!(idle.position_ms, 0);
+        assert_eq!(idle.peak_linear, 0.0);
+
+        // Start recording Both (mic + speakers) in WAV format
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::StartRecording {
+                    source: IpcRecordingSource::Both,
+                    format: Some(IpcRecordingFormat::Wav),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+
+        // Starting again while active returns an error
+        assert!(matches!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::StartRecording {
+                    source: IpcRecordingSource::Microphone,
+                    format: None,
+                },
+            ),
+            DaemonResponse::Error(_)
+        ));
+
+        // Feed 200 ms of mic + speakers synthetic PCM
+        let frames = 9_600usize; // 200 ms at 48 kHz
+        state
+            .recorder
+            .push_mic_pcm(&vec![0.3f32; frames * 2], 48_000, 2)
+            .unwrap();
+        state
+            .recorder
+            .push_speaker_pcm(&vec![0.4f32; frames * 2], 48_000, 2)
+            .unwrap();
+
+        let DaemonResponse::RecordingStatus(active) =
+            dispatch_ipc(&mut state, DaemonCommand::GetRecordingStatus)
+        else {
+            panic!("expected active RecordingStatus");
+        };
+        assert!(active.is_recording);
+        assert_eq!(active.source, Some(IpcRecordingSource::Both));
+        assert_eq!(active.position_ms, 200);
+        assert!((active.peak_linear - 0.4).abs() < 0.01);
+
+        // Stop, save as WAV, and import into library
+        let DaemonResponse::RecordingStopped {
+            path,
+            duration_ms,
+            sound_id,
+        } = dispatch_ipc(
+            &mut state,
+            DaemonCommand::StopRecording {
+                output_path: Some(wav_path.clone()),
+                format: Some(IpcRecordingFormat::Wav),
+                import_to_library: true,
+                title: Some("Mixed Clip".into()),
+            },
+        )
+        else {
+            panic!("expected RecordingStopped");
+        };
+        assert_eq!(path.as_deref(), Some(wav_path.as_path()));
+        assert_eq!(duration_ms, 200);
+        let imported_id = sound_id.expect("should return imported sound_id");
+        assert!(wav_path.is_file());
+        assert_eq!(state.sounds.len(), 1);
+        assert_eq!(state.sounds[0].id, imported_id);
+        assert_eq!(state.sounds[0].title, "Mixed Clip");
+        assert_eq!(state.sounds[0].duration_ms, Some(200));
+        let persisted = SoundLibrary::load_json(&library_path).unwrap();
+        assert_eq!(persisted.sounds.len(), 1);
+        assert_eq!(persisted.sounds[0].id, imported_id);
+
+        // Record a second clip as FLAC without library import
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::StartRecording {
+                    source: IpcRecordingSource::Speakers,
+                    format: Some(IpcRecordingFormat::Flac),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        state
+            .recorder
+            .push_speaker_pcm(&vec![0.25f32; 4_800 * 2], 48_000, 2)
+            .unwrap();
+        let DaemonResponse::RecordingStopped {
+            path,
+            duration_ms,
+            sound_id,
+        } = dispatch_ipc(
+            &mut state,
+            DaemonCommand::StopRecording {
+                output_path: Some(flac_path.clone()),
+                format: None, // inferred from .flac extension
+                import_to_library: false,
+                title: None,
+            },
+        )
+        else {
+            panic!("expected RecordingStopped for FLAC");
+        };
+        assert_eq!(path.as_deref(), Some(flac_path.as_path()));
+        assert_eq!(duration_ms, 100);
+        assert_eq!(sound_id, None);
+        let flac_bytes = fs::read(&flac_path).unwrap();
+        assert!(flac_bytes.starts_with(b"fLaC"));
+        assert_eq!(state.sounds.len(), 1);
+
+        // Last recorded path is reflected in idle status
+        let DaemonResponse::RecordingStatus(after) =
+            dispatch_ipc(&mut state, DaemonCommand::GetRecordingStatus)
+        else {
+            panic!("expected RecordingStatus after stop");
+        };
+        assert!(!after.is_recording);
+        assert_eq!(after.last_recorded_path.as_deref(), Some(flac_path.as_path()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

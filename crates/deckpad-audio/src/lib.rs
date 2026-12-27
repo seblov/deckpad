@@ -7,6 +7,7 @@ pub mod decoder;
 pub mod dsp;
 pub mod loudness;
 pub mod playback;
+pub mod recorder;
 
 pub use backend::{AudioBackend, AudioDeviceInfo, AudioError, DeviceKind, StubBackend, default_backend};
 pub use cpal_backend::CpalBackend;
@@ -27,4 +28,8 @@ pub use loudness::{
 pub use playback::{
     PlaybackConfig, PlaybackEngine, PlaybackError, PlaybackStatus, SoundClip, ptt_delay_ms_for_routing,
     routes_mic, routes_speakers,
+};
+pub use recorder::{
+    AudioRecorder, RecordedClip, RecorderConfig, RecorderError, RecordingFormat, RecordingSource,
+    encode_flac_pcm16, encode_wav_pcm16,
 };

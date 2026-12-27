@@ -480,29 +480,35 @@ fn handle_request_mode(state: &mut DaemonState, request: &str, from_cli: bool) -
             R200.to_string()
         }
         "dostartrecording" => {
-            if state.recording.is_none() {
-                state.recording = Some(RecordingSource::Microphone);
+            if !state.recorder.is_recording() {
+                let _ = state.start_recording(RecordingSource::Microphone, None);
             }
             R200.to_string()
         }
-        "dostartrecordingspeakers" => match state.recording {
+        "dostartrecordingspeakers" => match state.recorder.active_source() {
             Some(RecordingSource::Speakers) => R200.to_string(),
-            Some(RecordingSource::Microphone) => R409_RECORDING_MIC.to_string(),
-            None => {
-                state.recording = Some(RecordingSource::Speakers);
-                R200.to_string()
+            Some(RecordingSource::Microphone | RecordingSource::Both) => {
+                R409_RECORDING_MIC.to_string()
             }
+            None => match state.start_recording(RecordingSource::Speakers, None) {
+                Ok(()) => R200.to_string(),
+                Err(_) => R500.to_string(),
+            },
         },
-        "dostartrecordingmicrophone" => match state.recording {
+        "dostartrecordingmicrophone" => match state.recorder.active_source() {
             Some(RecordingSource::Microphone) => R200.to_string(),
-            Some(RecordingSource::Speakers) => R409_RECORDING_SPEAKERS.to_string(),
-            None => {
-                state.recording = Some(RecordingSource::Microphone);
-                R200.to_string()
+            Some(RecordingSource::Speakers | RecordingSource::Both) => {
+                R409_RECORDING_SPEAKERS.to_string()
             }
+            None => match state.start_recording(RecordingSource::Microphone, None) {
+                Ok(()) => R200.to_string(),
+                Err(_) => R500.to_string(),
+            },
         },
         "dostoprecording" => {
-            state.recording = None;
+            if state.recorder.is_recording() {
+                let _ = state.stop_recording(None, None, false, None);
+            }
             R200.to_string()
         }
 
@@ -683,8 +689,8 @@ fn handle_request_mode(state: &mut DaemonState, request: &str, from_cli: bool) -
         }
         "getplaybackpositioninms" => state.playback.position_ms.to_string(),
         "getplaybackdurationinms" => state.playback.duration_ms.to_string(),
-        "getrecordingpeak" => "0".to_string(),
-        "getrecordingpositioninms" => "0".to_string(),
+        "getrecordingpeak" => state.recording_peak_soundpad().to_string(),
+        "getrecordingpositioninms" => state.recording_position_ms().to_string(),
         "gettitletext" => "DeckPad".to_string(),
         "getstatusbartext" => " ".to_string(),
         "getplaystatus" => state.playback.status.as_str().to_string(),
@@ -1525,6 +1531,32 @@ mod tests {
         assert_eq!(request(&mut state, "DoStopRecording()"), "R-200");
         assert_eq!(request(&mut state, "DoStartRecording()"), "R-200");
         assert_eq!(state.recording, Some(RecordingSource::Microphone));
+    }
+
+    #[test]
+    fn recording_peak_and_position_track_live_capture() {
+        let mut state = fixture();
+        assert_eq!(request(&mut state, "GetRecordingPeak()"), "0");
+        assert_eq!(request(&mut state, "GetRecordingPositionInMs()"), "0");
+
+        assert_eq!(request(&mut state, "DoStartRecordingMicrophone()"), "R-200");
+        // Push 250 ms of 48 kHz stereo PCM at amplitude 0.5 -> 12,000 frames.
+        let samples = vec![0.5f32; 12_000 * 2];
+        state
+            .recorder
+            .push_mic_pcm(&samples, 48_000, 2)
+            .expect("push synthetic mic samples");
+
+        let peak: i32 = request(&mut state, "GetRecordingPeak()")
+            .parse()
+            .expect("numeric peak");
+        assert_eq!(peak, 55, "0.5 * 111.0 truncated should be 55");
+        assert_eq!(request(&mut state, "GetRecordingPositionInMs()"), "250");
+
+        assert_eq!(request(&mut state, "DoStopRecording()"), "R-200");
+        assert_eq!(request(&mut state, "GetRecordingPeak()"), "0");
+        assert_eq!(request(&mut state, "GetRecordingPositionInMs()"), "0");
+        assert_eq!(state.recording, None);
     }
 
     #[test]

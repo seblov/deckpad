@@ -4,12 +4,15 @@ use crate::deck_hw::is_elgato_streamdeck_running;
 use crate::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyDispatcher, HotkeyTarget};
 use crate::ptt::{MockPttDriver, PttController, PttDriver, PttMode};
 use deckpad_audio::{
-    CpalBackend, Envelope, FadeCurve, PlaybackConfig, PlaybackEngine, SoundClip, apply_gain,
-    db_to_linear, decode_file, linear_to_db, routes_mic,
+    AudioRecorder, CpalBackend, Envelope, FadeCurve, PlaybackConfig, PlaybackEngine, RecordedClip,
+    RecorderConfig, RecorderError, RecordingFormat, SoundClip, apply_gain, db_to_linear,
+    decode_file, linear_to_db, routes_mic,
 };
 use deckpad_core::config::AppConfig;
 use deckpad_core::deck::{DeckAction, DeckKey, DeckProfile, KeyVisual};
-use deckpad_core::ipc::{DaemonStatus, PhysicalDeckInfo};
+use deckpad_core::ipc::{
+    DaemonStatus, IpcRecordingSource, PhysicalDeckInfo, RecordingStatus,
+};
 use deckpad_core::library::{DeckStore, SoundLibrary};
 use deckpad_core::sound::{Category, CategoryId, RoutingTarget, SoundEdit, SoundEntry, SoundId};
 use deckpad_streamdeck::{
@@ -70,10 +73,14 @@ impl Default for PlaybackState {
 }
 
 /// Active recording source, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordingSource {
-    Speakers,
-    Microphone,
+pub use deckpad_audio::RecordingSource;
+
+/// Result returned when stopping an active recording.
+#[derive(Debug, Clone)]
+pub struct StopRecordingOutcome {
+    pub clip: RecordedClip,
+    pub saved_path: Option<PathBuf>,
+    pub sound_id: Option<SoundId>,
 }
 
 /// Resolution of a numeric Remote Control category index.
@@ -135,6 +142,15 @@ pub struct DaemonState {
     pub selected_category: i32,
     pub search_query: String,
     pub recording: Option<RecordingSource>,
+    /// Live audio recorder managing microphone and system-loopback PCM capture.
+    pub recorder: AudioRecorder,
+    /// When `true`, `start_recording` opens real OS audio streams via CPAL; when `false`
+    /// (default in unit tests), it uses hardware-free synthetic capture sessions.
+    pub recorder_use_hardware: bool,
+    /// Optional directory where stopped recordings are auto-saved when no explicit path is given.
+    pub recordings_dir: Option<PathBuf>,
+    /// Most recently saved recording path, if any.
+    pub last_recorded_path: Option<PathBuf>,
     pub is_trial: bool,
     pub decks: DeckManager,
     pub action_executor: ActionExecutor,
@@ -207,6 +223,10 @@ impl DaemonState {
             selected_category: ALL_SOUNDS_CATEGORY_INDEX,
             search_query: String::new(),
             recording: None,
+            recorder: AudioRecorder::new(),
+            recorder_use_hardware: false,
+            recordings_dir: None,
+            last_recorded_path: None,
             is_trial: false,
             decks: DeckManager::new(),
             action_executor: ActionExecutor,
@@ -1396,6 +1416,143 @@ impl DaemonState {
         }
     }
 
+    // --- Recording --------------------------------------------------------------------
+
+    /// Start audio recording from `source` using either live CPAL capture (`recorder_use_hardware`)
+    /// or a hardware-free synthetic capture session.
+    pub fn start_recording(
+        &mut self,
+        source: RecordingSource,
+        format: Option<RecordingFormat>,
+    ) -> Result<(), RecorderError> {
+        let (sample_rate, channels) = {
+            let engine = self.engine();
+            let cfg = engine.config();
+            (cfg.sample_rate.max(1), cfg.channels.max(1))
+        };
+        let config = RecorderConfig {
+            sample_rate,
+            channels,
+            format: format.unwrap_or_default(),
+            input_device: self.config.audio.input_device.clone(),
+            output_device: self.config.audio.output_device.clone(),
+        };
+        if self.recorder_use_hardware {
+            self.recorder.start_hardware(source, config)?;
+        } else {
+            self.recorder.start_synthetic(source, config)?;
+        }
+        self.recording = Some(source);
+        Ok(())
+    }
+
+    /// Stop the active recording, optionally saving to disk and importing into the library.
+    pub fn stop_recording(
+        &mut self,
+        output_path: Option<PathBuf>,
+        format: Option<RecordingFormat>,
+        import_to_library: bool,
+        title: Option<String>,
+    ) -> Result<StopRecordingOutcome, RecorderError> {
+        let session_format = self
+            .recorder
+            .active_config()
+            .map(|cfg| cfg.format)
+            .unwrap_or_default();
+        let clip = self.recorder.stop()?;
+        self.recording = None;
+
+        let target_format = format
+            .or_else(|| output_path.as_deref().map(RecordingFormat::from_path))
+            .unwrap_or(session_format);
+
+        let destination = output_path.or_else(|| {
+            self.recordings_dir
+                .as_ref()
+                .filter(|_| clip.frame_count() > 0 || import_to_library)
+                .map(|dir| {
+                    let millis = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    dir.join(format!("recording-{millis}.{}", target_format.extension()))
+                })
+        });
+
+        let saved_path = if let Some(path) = destination {
+            clip.save(&path, target_format)?;
+            Some(path)
+        } else {
+            None
+        };
+
+        if saved_path.is_some() {
+            self.last_recorded_path = saved_path.clone();
+        }
+
+        let sound_id = if import_to_library {
+            if let Some(path) = saved_path.clone() {
+                match self.insert_sound(path, self.selected_category, None) {
+                    Ok(id) => {
+                        if let Some(entry) = self.sounds.iter_mut().find(|s| s.id == id) {
+                            entry.duration_ms = Some(clip.duration_ms);
+                            if let Some(custom_title) = title.filter(|t| !t.trim().is_empty()) {
+                                entry.title = custom_title;
+                            }
+                        }
+                        if let Some(lib_path) = self.library_path.clone() {
+                            let library = SoundLibrary {
+                                sounds: self.sounds.clone(),
+                                categories: self.categories.clone(),
+                            };
+                            if let Err(err) = library.save_json(&lib_path) {
+                                tracing::warn!(
+                                    path = %lib_path.display(),
+                                    error = %err,
+                                    "failed to save sound library after recording import"
+                                );
+                            }
+                        }
+                        Some(id)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(StopRecordingOutcome {
+            clip,
+            saved_path,
+            sound_id,
+        })
+    }
+
+    /// Snapshot of live recording status, peak level, and elapsed duration.
+    pub fn recording_status(&self) -> RecordingStatus {
+        RecordingStatus {
+            is_recording: self.recorder.is_recording(),
+            source: self.recorder.active_source().map(to_ipc_recording_source),
+            peak_linear: self.recorder.peak_linear(),
+            peak_db: self.recorder.peak_db(),
+            position_ms: self.recorder.position_ms(),
+            last_recorded_path: self.last_recorded_path.clone(),
+        }
+    }
+
+    /// Live recording peak scaled for Soundpad's `GetRecordingPeak` command.
+    pub fn recording_peak_soundpad(&self) -> i32 {
+        self.recorder.soundpad_peak()
+    }
+
+    /// Live elapsed recording position in milliseconds.
+    pub fn recording_position_ms(&self) -> u64 {
+        self.recorder.position_ms()
+    }
+
     fn next_random(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x << 13;
@@ -1432,6 +1589,14 @@ fn apply_sound_edit(clip: &mut SoundClip, edit: &SoundEdit) {
         let gain = db_to_linear(edit.gain_db);
         let gains = vec![gain; usize::from(clip.channels.max(1))];
         apply_gain(&mut clip.samples, clip.channels, &gains);
+    }
+}
+
+fn to_ipc_recording_source(source: RecordingSource) -> IpcRecordingSource {
+    match source {
+        RecordingSource::Microphone => IpcRecordingSource::Microphone,
+        RecordingSource::Speakers => IpcRecordingSource::Speakers,
+        RecordingSource::Both => IpcRecordingSource::Both,
     }
 }
 
