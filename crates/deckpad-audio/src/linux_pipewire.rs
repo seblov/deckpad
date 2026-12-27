@@ -280,7 +280,11 @@ fn serialize_audio_format_pod(spec: AudioFormatSpec) -> Result<Vec<u8>, AudioErr
     }
     audio_info.set_position(position);
 
-    let obj: spa::pod::Object = audio_info.into();
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: audio_info.into(),
+    };
     let (bytes, _) = PodSerializer::serialize(Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
         .map_err(|err| AudioError::Backend(format!("failed to serialize SPA audio pod: {err:?}")))?;
     Ok(bytes.into_inner())
