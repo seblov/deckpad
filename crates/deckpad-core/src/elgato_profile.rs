@@ -9,7 +9,9 @@
 //! app/URL launchers, media keys, folders, and multi-actions) while preserving
 //! third-party Elgato plugin actions untouched across export.
 
-use crate::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual, MediaKey};
+use crate::deck::{
+    DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, DialBinding, KeyVisual, MediaKey,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -398,9 +400,20 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
             })?;
 
         let mut keys = BTreeMap::new();
+        let mut dials = BTreeMap::new();
         for controller in parsed.controllers.unwrap_or_default() {
-            if controller.kind.as_deref().is_some_and(|k| k != "Keypad") {
-                continue;
+            match controller.kind.as_deref() {
+                Some("Encoder") => {
+                    for (coord, action_obj) in controller.actions.unwrap_or_default() {
+                        let Some(dial_index) = parse_elgato_dial_index(&coord) else {
+                            continue;
+                        };
+                        dials.insert(dial_index, convert_elgato_dial(&action_obj));
+                    }
+                    continue;
+                }
+                Some(kind) if kind != "Keypad" => continue,
+                _ => {}
             }
             for (coord, action_obj) in controller.actions.unwrap_or_default() {
                 let Some(key_index) = parse_elgato_coord(&coord, cols) else {
@@ -455,7 +468,7 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
             id: page_id,
             name: page_name,
             keys,
-            dials: BTreeMap::new(),
+            dials,
         });
         cursor += 1;
     }
@@ -598,13 +611,27 @@ fn export_sd_profile_dir(
             actions_map.insert(coord, export_deck_key(deck_key));
         }
 
-        let page_manifest = json!({
-            "Controllers": [
-                {
-                    "Actions": Value::Object(actions_map),
-                    "Type": "Keypad"
+        let mut controllers = vec![json!({
+            "Actions": Value::Object(actions_map),
+            "Type": "Keypad"
+        })];
+        if !page.dials.is_empty() {
+            let mut dial_actions = serde_json::Map::new();
+            for (&dial_index, dial_binding) in &page.dials {
+                if dial_index < 4 {
+                    dial_actions.insert(format!("{dial_index},0"), export_dial_binding(dial_binding));
                 }
-            ],
+            }
+            if !dial_actions.is_empty() {
+                controllers.push(json!({
+                    "Actions": Value::Object(dial_actions),
+                    "Type": "Encoder"
+                }));
+            }
+        }
+
+        let page_manifest = json!({
+            "Controllers": controllers,
             "Icon": "",
             "Name": page.name
         });
@@ -836,6 +863,156 @@ const OPEN_CHILD_UUID: &str = "com.elgato.streamdeck.profile.openchild";
 const BACK_TO_PARENT_UUID: &str = "com.elgato.streamdeck.profile.backtoparent";
 const SOUNDPAD_PLAY_UUID: &str = "com.barraider.soundpadplay";
 const SOUNDPAD_STOP_UUID: &str = "com.barraider.soundpadstop";
+const DECKPAD_DIAL_UUID: &str = "dev.seblov.deckpad.dial";
+
+fn parse_elgato_dial_index(coord: &str) -> Option<usize> {
+    let idx = parse_elgato_coord(coord, 4).or_else(|| coord.trim().parse::<usize>().ok())?;
+    (idx < 4).then_some(idx)
+}
+
+fn extract_elgato_brightness(settings: &Value) -> u8 {
+    for key in ["value", "brightness", "percent"] {
+        let Some(val) = settings.get(key) else {
+            continue;
+        };
+        let parsed = match val {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        if let Some(num) = parsed {
+            return num.min(100) as u8;
+        }
+    }
+    80
+}
+
+fn convert_elgato_dial(entry: &ElgatoActionEntry) -> DialBinding {
+    let label = entry
+        .states
+        .first()
+        .map(|s| s.title.trim())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let name = entry.name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .unwrap_or_default();
+
+    if entry.uuid == DECKPAD_DIAL_UUID {
+        let turn_cw = entry
+            .settings
+            .get("turn_cw")
+            .and_then(|v| serde_json::from_value::<DeckAction>(v.clone()).ok())
+            .map(Box::new);
+        let turn_ccw = entry
+            .settings
+            .get("turn_ccw")
+            .and_then(|v| serde_json::from_value::<DeckAction>(v.clone()).ok())
+            .map(Box::new);
+        let press = entry
+            .settings
+            .get("press")
+            .and_then(|v| serde_json::from_value::<DeckAction>(v.clone()).ok())
+            .map(Box::new);
+        let touch_tap = entry
+            .settings
+            .get("touch_tap")
+            .and_then(|v| serde_json::from_value::<DeckAction>(v.clone()).ok())
+            .map(Box::new);
+        return DialBinding {
+            label,
+            turn_cw,
+            turn_ccw,
+            press,
+            touch_tap,
+        };
+    }
+
+    match entry.uuid.as_str() {
+        "com.elgato.streamdeck.system.multimedia" => DialBinding {
+            label: if label.is_empty() {
+                "Volume".into()
+            } else {
+                label
+            },
+            turn_cw: Some(Box::new(DeckAction::MediaControl(MediaKey::VolumeUp))),
+            turn_ccw: Some(Box::new(DeckAction::MediaControl(MediaKey::VolumeDown))),
+            press: Some(Box::new(DeckAction::MediaControl(MediaKey::Mute))),
+            touch_tap: Some(Box::new(DeckAction::MediaControl(MediaKey::PlayPause))),
+        },
+        "com.elgato.streamdeck.system.keybrightness" => {
+            let percent = extract_elgato_brightness(&entry.settings);
+            DialBinding {
+                label: if label.is_empty() {
+                    "Brightness".into()
+                } else {
+                    label
+                },
+                turn_cw: Some(Box::new(DeckAction::SetBrightness {
+                    percent: percent.clamp(10, 100),
+                })),
+                turn_ccw: Some(Box::new(DeckAction::SetBrightness {
+                    percent: percent.saturating_sub(25),
+                })),
+                press: Some(Box::new(DeckAction::SleepDeck)),
+                touch_tap: None,
+            }
+        }
+        _ => {
+            let action = translate_elgato_action(entry, &ElgatoActionContext::default());
+            let resolved_label = if label.is_empty() {
+                default_label_for_action(&action)
+            } else {
+                label
+            };
+            DialBinding {
+                label: resolved_label,
+                turn_cw: None,
+                turn_ccw: None,
+                press: Some(Box::new(action)),
+                touch_tap: None,
+            }
+        }
+    }
+}
+
+fn export_dial_binding(binding: &DialBinding) -> Value {
+    let mut settings = serde_json::Map::new();
+    if let Some(action) = &binding.turn_cw
+        && let Ok(val) = serde_json::to_value(action)
+    {
+        settings.insert("turn_cw".to_string(), val);
+    }
+    if let Some(action) = &binding.turn_ccw
+        && let Ok(val) = serde_json::to_value(action)
+    {
+        settings.insert("turn_ccw".to_string(), val);
+    }
+    if let Some(action) = &binding.press
+        && let Ok(val) = serde_json::to_value(action)
+    {
+        settings.insert("press".to_string(), val);
+    }
+    if let Some(action) = &binding.touch_tap
+        && let Ok(val) = serde_json::to_value(action)
+    {
+        settings.insert("touch_tap".to_string(), val);
+    }
+    json!({
+        "Name": if binding.label.is_empty() { "Dial" } else { binding.label.as_str() },
+        "Settings": Value::Object(settings),
+        "State": 0,
+        "States": [
+            {
+                "Image": "",
+                "Title": binding.label
+            }
+        ],
+        "UUID": DECKPAD_DIAL_UUID
+    })
+}
 
 #[derive(Default)]
 struct ElgatoActionContext {
@@ -1019,6 +1196,45 @@ fn translate_elgato_action(entry: &ElgatoActionEntry, ctx: &ElgatoActionContext)
                 .collect();
             DeckAction::MultiAction { actions }
         }
+        "com.elgato.streamdeck.multiactions.routine2" => {
+            let state_a = entry
+                .sub_actions
+                .first()
+                .map(|group| {
+                    group
+                        .actions
+                        .iter()
+                        .map(|sub| translate_elgato_action(sub, &ElgatoActionContext::default()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let state_b = entry
+                .sub_actions
+                .get(1)
+                .map(|group| {
+                    group
+                        .actions
+                        .iter()
+                        .map(|sub| translate_elgato_action(sub, &ElgatoActionContext::default()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            DeckAction::MultiActionSwitch { state_a, state_b }
+        }
+        "com.elgato.streamdeck.multiactions.random" => {
+            let actions = entry
+                .sub_actions
+                .iter()
+                .flat_map(|group| group.actions.iter())
+                .map(|sub| translate_elgato_action(sub, &ElgatoActionContext::default()))
+                .collect();
+            DeckAction::RandomAction { actions }
+        }
+        "com.elgato.streamdeck.system.keybrightness" => {
+            let percent = extract_elgato_brightness(&entry.settings);
+            DeckAction::SetBrightness { percent }
+        }
+        "com.elgato.streamdeck.system.sleep" => DeckAction::SleepDeck,
         BACK_TO_PARENT_UUID => match ctx.parent_page {
             Some(page_index) => DeckAction::SwitchPage { page_index },
             None => DeckAction::NavigateBack,
@@ -1155,6 +1371,61 @@ fn export_deck_key(key: &DeckKey) -> Value {
                 vec![json!({ "Actions": nested })],
             )
         }
+        DeckAction::MultiActionSwitch { state_a, state_b } => {
+            let nested_a: Vec<Value> = state_a
+                .iter()
+                .map(|act| {
+                    export_deck_key(&DeckKey {
+                        visual: KeyVisual::default(),
+                        action: act.clone(),
+                    })
+                })
+                .collect();
+            let nested_b: Vec<Value> = state_b
+                .iter()
+                .map(|act| {
+                    export_deck_key(&DeckKey {
+                        visual: KeyVisual::default(),
+                        action: act.clone(),
+                    })
+                })
+                .collect();
+            (
+                "com.elgato.streamdeck.multiactions.routine2".to_string(),
+                "Multi Action Switch".to_string(),
+                json!({}),
+                vec![json!({ "Actions": nested_a }), json!({ "Actions": nested_b })],
+            )
+        }
+        DeckAction::RandomAction { actions } => {
+            let nested: Vec<Value> = actions
+                .iter()
+                .map(|act| {
+                    export_deck_key(&DeckKey {
+                        visual: KeyVisual::default(),
+                        action: act.clone(),
+                    })
+                })
+                .collect();
+            (
+                "com.elgato.streamdeck.multiactions.random".to_string(),
+                "Random Action".to_string(),
+                json!({}),
+                vec![json!({ "Actions": nested })],
+            )
+        }
+        DeckAction::SetBrightness { percent } => (
+            "com.elgato.streamdeck.system.keybrightness".to_string(),
+            "Brightness".to_string(),
+            json!({ "value": (*percent).min(100) }),
+            Vec::new(),
+        ),
+        DeckAction::SleepDeck => (
+            "com.elgato.streamdeck.system.sleep".to_string(),
+            "Sleep".to_string(),
+            json!({}),
+            Vec::new(),
+        ),
         DeckAction::StopAll => (
             "dev.seblov.deckpad.stop-all".to_string(),
             "Stop All Sounds".to_string(),
@@ -1224,6 +1495,10 @@ fn default_label_for_action(action: &DeckAction) -> String {
         DeckAction::TypeText { .. } => "Text".into(),
         DeckAction::Delay { millis } => format!("Delay {millis}ms"),
         DeckAction::MultiAction { .. } => "Multi Action".into(),
+        DeckAction::MultiActionSwitch { .. } => "Multi Switch".into(),
+        DeckAction::RandomAction { .. } => "Random".into(),
+        DeckAction::SetBrightness { percent } => format!("Brightness {percent}%"),
+        DeckAction::SleepDeck => "Sleep".into(),
         DeckAction::MediaControl(k) => format!("{k:?}"),
         DeckAction::PluginAction { name, .. } => name.clone(),
         DeckAction::StopAll => "Stop All".into(),
@@ -1873,6 +2148,197 @@ mod tests {
             DeckAction::SwitchPage { page_index: 0 }
         );
         assert_eq!(untitled.keys[&0].visual.label, "Back");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_and_exports_switch_random_brightness_sleep_and_encoder_dials() {
+        let dir =
+            std::env::temp_dir().join(format!("deckpad-elgato-parity-test-{}", Uuid::new_v4()));
+        let profile_dir = dir.join("PlusParity.sdProfile");
+        let page_id = "44444444-4444-4444-4444-444444444444";
+        let page_dir = profile_dir.join("Profiles").join(page_id);
+        fs::create_dir_all(&page_dir).unwrap();
+
+        fs::write(
+            profile_dir.join("manifest.json"),
+            r#"{
+                "Device": { "Model": "20GBD9901", "UUID": "PLUS-1" },
+                "Name": "Stream Deck Plus Parity",
+                "Pages": {
+                    "Current": "44444444-4444-4444-4444-444444444444",
+                    "Pages": ["44444444-4444-4444-4444-444444444444"]
+                },
+                "Version": "2.0"
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            page_dir.join("manifest.json"),
+            r#"{
+                "Controllers": [
+                    {
+                        "Type": "Keypad",
+                        "Actions": {
+                            "0,0": {
+                                "UUID": "com.elgato.streamdeck.multiactions.routine2",
+                                "Name": "Multi Switch",
+                                "Settings": {},
+                                "States": [{ "Title": "Toggle Scene" }],
+                                "Actions": [
+                                    {
+                                        "Actions": [
+                                            {
+                                                "UUID": "dev.seblov.deckpad.toggle-mic-mute",
+                                                "Name": "Toggle Mic Mute",
+                                                "Settings": {},
+                                                "States": []
+                                            }
+                                        ]
+                                    },
+                                    {
+                                        "Actions": [
+                                            {
+                                                "UUID": "dev.seblov.deckpad.stop-all",
+                                                "Name": "Stop All",
+                                                "Settings": {},
+                                                "States": []
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                            "1,0": {
+                                "UUID": "com.elgato.streamdeck.multiactions.random",
+                                "Name": "Random",
+                                "Settings": {},
+                                "States": [{ "Title": "Random Clip" }],
+                                "Actions": [
+                                    {
+                                        "Actions": [
+                                            {
+                                                "UUID": "com.elgato.streamdeck.system.hotkey",
+                                                "Name": "Hotkey",
+                                                "Settings": { "chord": "Ctrl+1" },
+                                                "States": []
+                                            },
+                                            {
+                                                "UUID": "com.elgato.streamdeck.system.hotkey",
+                                                "Name": "Hotkey",
+                                                "Settings": { "chord": "Ctrl+2" },
+                                                "States": []
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                            "2,0": {
+                                "UUID": "com.elgato.streamdeck.system.keybrightness",
+                                "Name": "Brightness",
+                                "Settings": { "value": 45 },
+                                "States": [{ "Title": "Dim 45%" }]
+                            },
+                            "3,0": {
+                                "UUID": "com.elgato.streamdeck.system.sleep",
+                                "Name": "Sleep",
+                                "Settings": {},
+                                "States": [{ "Title": "Sleep Deck" }]
+                            }
+                        }
+                    },
+                    {
+                        "Type": "Encoder",
+                        "Actions": {
+                            "0,0": {
+                                "UUID": "com.elgato.streamdeck.system.multimedia",
+                                "Name": "Volume",
+                                "Settings": {},
+                                "States": [{ "Title": "Master Vol" }]
+                            },
+                            "2,0": {
+                                "UUID": "dev.seblov.deckpad.toggle-mic-mute",
+                                "Name": "Mic Dial",
+                                "Settings": {},
+                                "States": [{ "Title": "Mic Mute" }]
+                            },
+                            "4,0": {
+                                "UUID": "com.elgato.streamdeck.system.multimedia",
+                                "Name": "OutOfRange",
+                                "Settings": {},
+                                "States": [{ "Title": "Ignored" }]
+                            }
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let imported = import_sd_profile(&profile_dir).unwrap();
+        assert_eq!(imported.device_kind, DeckDeviceKind::ElgatoPlus);
+        assert_eq!(imported.pages.len(), 1);
+        let page = &imported.pages[0];
+
+        assert_eq!(
+            page.keys[&0].action,
+            DeckAction::MultiActionSwitch {
+                state_a: vec![DeckAction::ToggleMicMute],
+                state_b: vec![DeckAction::StopAll],
+            }
+        );
+        assert_eq!(
+            page.keys[&1].action,
+            DeckAction::RandomAction {
+                actions: vec![
+                    DeckAction::SendHotkey {
+                        chord: "Ctrl+1".into()
+                    },
+                    DeckAction::SendHotkey {
+                        chord: "Ctrl+2".into()
+                    },
+                ],
+            }
+        );
+        assert_eq!(page.keys[&2].action, DeckAction::SetBrightness { percent: 45 });
+        assert_eq!(page.keys[&3].action, DeckAction::SleepDeck);
+
+        assert_eq!(page.dials.len(), 2);
+        let dial0 = &page.dials[&0];
+        assert_eq!(dial0.label, "Master Vol");
+        assert_eq!(
+            dial0.turn_cw,
+            Some(Box::new(DeckAction::MediaControl(MediaKey::VolumeUp)))
+        );
+        assert_eq!(
+            dial0.turn_ccw,
+            Some(Box::new(DeckAction::MediaControl(MediaKey::VolumeDown)))
+        );
+        assert_eq!(
+            dial0.press,
+            Some(Box::new(DeckAction::MediaControl(MediaKey::Mute)))
+        );
+        assert_eq!(
+            dial0.touch_tap,
+            Some(Box::new(DeckAction::MediaControl(MediaKey::PlayPause)))
+        );
+
+        let dial2 = &page.dials[&2];
+        assert_eq!(dial2.label, "Mic Mute");
+        assert_eq!(dial2.press, Some(Box::new(DeckAction::ToggleMicMute)));
+
+        // Round-trip export -> re-import preserves all new actions and dials!
+        let export_root = dir.join("exported");
+        let exported_dir = export_sd_profile(&imported, &export_root).unwrap();
+        let reimported = import_sd_profile(&exported_dir).unwrap();
+        let repage = &reimported.pages[0];
+
+        assert_eq!(repage.keys[&0].action, page.keys[&0].action);
+        assert_eq!(repage.keys[&1].action, page.keys[&1].action);
+        assert_eq!(repage.keys[&2].action, page.keys[&2].action);
+        assert_eq!(repage.keys[&3].action, page.keys[&3].action);
+        assert_eq!(repage.dials, page.dials);
 
         let _ = fs::remove_dir_all(&dir);
     }

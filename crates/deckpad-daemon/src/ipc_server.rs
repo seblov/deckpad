@@ -204,14 +204,45 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
         DaemonCommand::GetRecordingStatus => {
             DaemonResponse::RecordingStatus(state.recording_status())
         }
-        DaemonCommand::ListPlugins
-        | DaemonCommand::RescanPlugins
-        | DaemonCommand::InstallPlugin { .. }
-        | DaemonCommand::StartPlugin { .. }
-        | DaemonCommand::StopPlugin { .. }
-        | DaemonCommand::TriggerPluginAction { .. }
-        | DaemonCommand::GetPluginKeyStates => {
-            DaemonResponse::Error("plugin host not yet wired".into())
+        DaemonCommand::ListPlugins => {
+            DaemonResponse::Plugins(state.plugin_runtime.list_plugins())
+        }
+        DaemonCommand::RescanPlugins => match state.plugin_runtime.rescan_plugins() {
+            Ok(plugins) => DaemonResponse::Plugins(plugins),
+            Err(err) => DaemonResponse::Error(err),
+        },
+        DaemonCommand::InstallPlugin { source_path } => {
+            match state.plugin_runtime.install_plugin(&source_path) {
+                Ok(info) => DaemonResponse::PluginInstalled(info),
+                Err(err) => DaemonResponse::Error(err),
+            }
+        }
+        DaemonCommand::StartPlugin { plugin_id } => {
+            match state.plugin_runtime.start_plugin(&plugin_id) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error(err),
+            }
+        }
+        DaemonCommand::StopPlugin { plugin_id } => {
+            match state.plugin_runtime.stop_plugin(&plugin_id) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error(err),
+            }
+        }
+        DaemonCommand::TriggerPluginAction {
+            action_uuid,
+            context,
+            settings,
+            is_key_up,
+        } => match state
+            .plugin_runtime
+            .trigger_action(&action_uuid, &context, settings, is_key_up)
+        {
+            Ok(()) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error(err),
+        },
+        DaemonCommand::GetPluginKeyStates => {
+            DaemonResponse::PluginKeyStates(state.plugin_runtime.key_states())
         }
     }
 }
@@ -2259,5 +2290,158 @@ mod tests {
         assert_eq!(after.last_recorded_path.as_deref(), Some(flac_path.as_path()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_ipc_commands_dispatch_through_mock_runtime() {
+        use crate::plugin_bridge::MockPluginRuntime;
+        use deckpad_core::ipc::{IpcPluginAction, IpcPluginInfo, IpcPluginKeyState};
+
+        let existing = IpcPluginInfo {
+            id: "com.example.counter".into(),
+            name: "Counter".into(),
+            author: "Example".into(),
+            version: "1.2.0".into(),
+            description: "Counter plugin".into(),
+            category: Some("Utilities".into()),
+            path: PathBuf::from("/plugins/com.example.counter.sdPlugin"),
+            sdk_version: 2,
+            running: false,
+            encrypted: false,
+            error: None,
+            actions: vec![IpcPluginAction {
+                uuid: "com.example.counter.increment".into(),
+                name: "Increment".into(),
+                tooltip: Some("Add 1".into()),
+                icon_path: None,
+                controllers: vec!["Keypad".into()],
+                supported_in_multi_actions: true,
+            }],
+        };
+
+        let mock = MockPluginRuntime::with_plugins(vec![existing.clone()]);
+        mock.set_key_states(vec![IpcPluginKeyState {
+            context: "deck-1:0:0".into(),
+            title: Some("42".into()),
+            state: Some(1),
+            alert: false,
+            ok: true,
+        }]);
+
+        let mut state = DaemonState::default();
+        state.set_plugin_runtime(Box::new(mock.clone()));
+
+        // 1. ListPlugins
+        assert_eq!(
+            dispatch_ipc(&mut state, DaemonCommand::ListPlugins),
+            DaemonResponse::Plugins(vec![existing.clone()])
+        );
+
+        // 2. RescanPlugins
+        assert_eq!(
+            dispatch_ipc(&mut state, DaemonCommand::RescanPlugins),
+            DaemonResponse::Plugins(vec![existing.clone()])
+        );
+        assert_eq!(mock.rescan_count(), 1);
+
+        // 3. InstallPlugin
+        let install_path = PathBuf::from("/tmp/com.example.timer.streamDeckPlugin");
+        let DaemonResponse::PluginInstalled(installed) = dispatch_ipc(
+            &mut state,
+            DaemonCommand::InstallPlugin {
+                source_path: install_path.clone(),
+            },
+        ) else {
+            panic!("expected PluginInstalled");
+        };
+        assert_eq!(installed.id, "com.example.timer");
+        assert_eq!(mock.installed_sources(), vec![install_path]);
+
+        // 4. StartPlugin
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::StartPlugin {
+                    plugin_id: "com.example.counter".into(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let DaemonResponse::Plugins(after_start) =
+            dispatch_ipc(&mut state, DaemonCommand::ListPlugins)
+        else {
+            panic!("expected Plugins");
+        };
+        assert!(
+            after_start
+                .iter()
+                .find(|p| p.id == "com.example.counter")
+                .unwrap()
+                .running
+        );
+        assert!(matches!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::StartPlugin {
+                    plugin_id: "missing.plugin".into(),
+                },
+            ),
+            DaemonResponse::Error(_)
+        ));
+
+        // 5. StopPlugin
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::StopPlugin {
+                    plugin_id: "com.example.counter".into(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let DaemonResponse::Plugins(after_stop) =
+            dispatch_ipc(&mut state, DaemonCommand::ListPlugins)
+        else {
+            panic!("expected Plugins");
+        };
+        assert!(
+            !after_stop
+                .iter()
+                .find(|p| p.id == "com.example.counter")
+                .unwrap()
+                .running
+        );
+
+        // 6. TriggerPluginAction
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::TriggerPluginAction {
+                    action_uuid: "com.example.counter.increment".into(),
+                    context: "deck-1:0:0".into(),
+                    settings: serde_json::json!({ "step": 2 }),
+                    is_key_up: true,
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let triggered = mock.triggered_actions();
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].action_uuid, "com.example.counter.increment");
+        assert_eq!(triggered[0].context, "deck-1:0:0");
+        assert_eq!(triggered[0].settings, serde_json::json!({ "step": 2 }));
+        assert!(triggered[0].is_key_up);
+
+        // 7. GetPluginKeyStates
+        assert_eq!(
+            dispatch_ipc(&mut state, DaemonCommand::GetPluginKeyStates),
+            DaemonResponse::PluginKeyStates(vec![IpcPluginKeyState {
+                context: "deck-1:0:0".into(),
+                title: Some("42".into()),
+                state: Some(1),
+                alert: false,
+                ok: true,
+            }])
+        );
     }
 }
