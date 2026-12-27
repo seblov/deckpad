@@ -1,8 +1,14 @@
 //! Cross-platform OS executors for general Stream Deck actions
 //! (hotkeys/macros, launching apps/commands, opening URLs, typing text, media keys).
 
-use deckpad_core::deck::MediaKey;
+use deckpad_core::config::ObsConfig;
+use deckpad_core::deck::{MediaKey, ObsAction};
 use std::process::{Command, Stdio};
+
+/// Execute an OBS Studio WebSocket v5 action using `config`.
+pub fn execute_obs_action(config: &ObsConfig, action: &ObsAction) -> Result<(), String> {
+    crate::obs::execute_obs_action(config, action).map_err(|err| err.to_string())
+}
 
 /// Launch a program/command detached so it does not block the daemon.
 pub fn run_command(program: &str, args: &[String]) -> Result<(), String> {

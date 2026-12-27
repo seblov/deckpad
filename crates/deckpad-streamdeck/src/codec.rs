@@ -95,6 +95,28 @@ pub fn encode_for_device(
     }
 }
 
+/// Encode a Stream Deck+ touchstrip (or segment) image as JPEG without rotation.
+pub fn encode_touchstrip_jpeg(image: &RgbaImage) -> Result<Vec<u8>, StreamDeckError> {
+    if image.width == 0 || image.height == 0 {
+        return Err(StreamDeckError::ImageEncoding(
+            "touchstrip image dimensions must be non-zero".into(),
+        ));
+    }
+    encode_jpeg(image, DEFAULT_JPEG_QUALITY)
+}
+
+/// Rotate and encode a Stream Deck Neo infobar image (`248x58`, rotated 180°) as JPEG.
+pub fn encode_neo_infobar_jpeg(image: &RgbaImage) -> Result<Vec<u8>, StreamDeckError> {
+    if image.width != 248 || image.height != 58 {
+        return Err(StreamDeckError::ImageEncoding(format!(
+            "Neo infobar image must be 248x58, got {}x{}",
+            image.width, image.height
+        )));
+    }
+    let rotated = image.rotate_180();
+    encode_jpeg(&rotated, DEFAULT_JPEG_QUALITY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +226,26 @@ mod tests {
             Err(StreamDeckError::UnsupportedDevice(_))
         ));
         assert!(DeviceDescriptor::from_product_id(pid::PEDAL).is_some());
+    }
+
+    #[test]
+    fn encode_touchstrip_and_neo_infobar_jpegs() {
+        let strip = RgbaImage::new(200, 100, [10, 20, 30, 255]);
+        let strip_jpg = encode_touchstrip_jpeg(&strip).unwrap();
+        assert_eq!(&strip_jpg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&strip_jpg[strip_jpg.len() - 2..], &[0xFF, 0xD9]);
+
+        let neo_bar = RgbaImage::new(248, 58, [40, 50, 60, 255]);
+        let neo_jpg = encode_neo_infobar_jpeg(&neo_bar).unwrap();
+        assert_eq!(
+            neo_jpg,
+            encode_jpeg(&neo_bar.rotate_180(), DEFAULT_JPEG_QUALITY).unwrap()
+        );
+
+        let wrong_size = RgbaImage::new(100, 50, [0, 0, 0, 255]);
+        assert!(matches!(
+            encode_neo_infobar_jpeg(&wrong_size),
+            Err(StreamDeckError::ImageEncoding(_))
+        ));
     }
 }

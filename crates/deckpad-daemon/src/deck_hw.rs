@@ -2,8 +2,8 @@
 
 use crate::state::DaemonState;
 use deckpad_core::deck::DeckDeviceKind;
-use deckpad_streamdeck::DeviceDescriptor;
-use deckpad_streamdeck::hid_protocol::parse_key_states_report;
+use deckpad_streamdeck::hid_protocol::{InputReportDecoder, parse_key_states_report};
+use deckpad_streamdeck::{DeckEvent, DeviceDescriptor};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,13 +23,74 @@ pub fn is_elgato_streamdeck_running() -> bool {
     }
 }
 
-/// Continuously poll connected physical Stream Decks for key presses.
+/// Continuously poll connected physical Stream Decks for key, dial, and touch input.
 pub fn poll_physical_decks(state: Arc<Mutex<DaemonState>>) {
-    let mut previous = HashMap::new();
+    let mut decoders: HashMap<String, InputReportDecoder> = HashMap::new();
     loop {
-        poll_physical_decks_once(&state, &mut previous);
+        let _ = poll_physical_decks_with_decoders(&state, &mut decoders);
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Read one non-blocking report per connected deck, decode keys/dials/touchstrip/touch-points,
+/// and dispatch all resulting [`DeckInput`] events.
+pub fn poll_physical_decks_with_decoders(
+    state: &Arc<Mutex<DaemonState>>,
+    decoders: &mut HashMap<String, InputReportDecoder>,
+) -> Vec<DeckEvent> {
+    let decks: Vec<(String, DeckDeviceKind)> = {
+        let state = lock(state);
+        state
+            .decks
+            .list_decks()
+            .into_iter()
+            .map(|deck| (deck.id.clone(), deck.kind))
+            .collect()
+    };
+    decoders.retain(|deck_id, _| decks.iter().any(|(id, _)| id == deck_id));
+    let mut emitted = Vec::new();
+    for (deck_id, kind) in decks {
+        let Some(descriptor) = DeviceDescriptor::for_kind(kind) else {
+            continue;
+        };
+        let report = {
+            let mut state = lock(state);
+            state.decks.read_report(&deck_id, 0)
+        };
+        let report = match report {
+            Ok(Some(report)) => report,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::debug!(
+                    deck_id = %deck_id,
+                    error = %err,
+                    "failed to read Stream Deck HID report"
+                );
+                continue;
+            }
+        };
+        let inputs = decoders
+            .entry(deck_id.clone())
+            .or_default()
+            .decode(descriptor, &report);
+        if inputs.is_empty() {
+            continue;
+        }
+        let mut state = lock(state);
+        for input in inputs {
+            match state.handle_deck_input(&deck_id, input) {
+                Ok(events) => emitted.extend(events),
+                Err(err) => {
+                    tracing::debug!(
+                        deck_id = %deck_id,
+                        error = %err,
+                        "failed to dispatch Stream Deck input"
+                    );
+                }
+            }
+        }
+    }
+    emitted
 }
 
 /// Read one non-blocking report per connected deck and dispatch rising-edge key presses.

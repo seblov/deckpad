@@ -12,10 +12,43 @@ use deckpad_core::deck::DeckAction;
 /// Raw input from a physical deck or virtual grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeckInput {
-    KeyPress { key_index: usize },
-    KeyRelease { key_index: usize },
-    DialRotate { dial_index: usize, delta: i32 },
-    DialPress { dial_index: usize },
+    KeyPress {
+        key_index: usize,
+    },
+    KeyRelease {
+        key_index: usize,
+    },
+    DialRotate {
+        dial_index: usize,
+        delta: i32,
+    },
+    DialPress {
+        dial_index: usize,
+    },
+    DialRelease {
+        dial_index: usize,
+    },
+    /// Stream Deck+ touchstrip tap or long press.
+    TouchTap {
+        x: u16,
+        y: u16,
+        long: bool,
+    },
+    /// Stream Deck+ touchstrip swipe gesture.
+    TouchSwipe {
+        start_x: u16,
+        start_y: u16,
+        end_x: u16,
+        end_y: u16,
+    },
+    /// Stream Deck Neo capacitive touch point pressed (`0` = left, `1` = right).
+    TouchPointPress {
+        point_index: usize,
+    },
+    /// Stream Deck Neo capacitive touch point released (`0` = left, `1` = right).
+    TouchPointRelease {
+        point_index: usize,
+    },
 }
 
 /// Typed event emitted after processing deck input.
@@ -37,6 +70,31 @@ pub enum DeckEvent {
     DialPressed {
         deck_id: String,
         dial_index: usize,
+    },
+    DialReleased {
+        deck_id: String,
+        dial_index: usize,
+    },
+    TouchTapped {
+        deck_id: String,
+        x: u16,
+        y: u16,
+        long: bool,
+    },
+    TouchSwiped {
+        deck_id: String,
+        start_x: u16,
+        start_y: u16,
+        end_x: u16,
+        end_y: u16,
+    },
+    TouchPointPressed {
+        deck_id: String,
+        point_index: usize,
+    },
+    TouchPointReleased {
+        deck_id: String,
+        point_index: usize,
     },
     /// Internal navigation changed the deck's active page.
     PageChanged {
@@ -88,6 +146,38 @@ impl ActionExecutor {
                 deck_id: deck,
                 dial_index,
             }]),
+            DeckInput::DialRelease { dial_index } => Ok(vec![DeckEvent::DialReleased {
+                deck_id: deck,
+                dial_index,
+            }]),
+            DeckInput::TouchTap { x, y, long } => Ok(vec![DeckEvent::TouchTapped {
+                deck_id: deck,
+                x,
+                y,
+                long,
+            }]),
+            DeckInput::TouchSwipe {
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+            } => Ok(vec![DeckEvent::TouchSwiped {
+                deck_id: deck,
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+            }]),
+            DeckInput::TouchPointPress { point_index } => Ok(vec![DeckEvent::TouchPointPressed {
+                deck_id: deck,
+                point_index,
+            }]),
+            DeckInput::TouchPointRelease { point_index } => {
+                Ok(vec![DeckEvent::TouchPointReleased {
+                    deck_id: deck,
+                    point_index,
+                }])
+            }
         }
     }
 
@@ -501,6 +591,86 @@ mod tests {
                 DeckInput::DialPress { dial_index: 0 }
             ),
             Err(StreamDeckError::DeckNotFound("missing".into()))
+        );
+    }
+
+    #[test]
+    fn plus_touch_and_neo_touch_point_inputs_emit_typed_events() {
+        let mut f = fixture();
+
+        assert_eq!(
+            ActionExecutor::handle_input(
+                &mut f.mgr,
+                "deck-1",
+                DeckInput::DialRelease { dial_index: 2 }
+            )
+            .unwrap(),
+            vec![DeckEvent::DialReleased {
+                deck_id: "deck-1".into(),
+                dial_index: 2
+            }]
+        );
+        assert_eq!(
+            ActionExecutor::handle_input(
+                &mut f.mgr,
+                "deck-1",
+                DeckInput::TouchTap {
+                    x: 150,
+                    y: 40,
+                    long: true
+                }
+            )
+            .unwrap(),
+            vec![DeckEvent::TouchTapped {
+                deck_id: "deck-1".into(),
+                x: 150,
+                y: 40,
+                long: true
+            }]
+        );
+        assert_eq!(
+            ActionExecutor::handle_input(
+                &mut f.mgr,
+                "deck-1",
+                DeckInput::TouchSwipe {
+                    start_x: 10,
+                    start_y: 50,
+                    end_x: 700,
+                    end_y: 50
+                }
+            )
+            .unwrap(),
+            vec![DeckEvent::TouchSwiped {
+                deck_id: "deck-1".into(),
+                start_x: 10,
+                start_y: 50,
+                end_x: 700,
+                end_y: 50
+            }]
+        );
+        assert_eq!(
+            ActionExecutor::handle_input(
+                &mut f.mgr,
+                "deck-1",
+                DeckInput::TouchPointPress { point_index: 0 }
+            )
+            .unwrap(),
+            vec![DeckEvent::TouchPointPressed {
+                deck_id: "deck-1".into(),
+                point_index: 0
+            }]
+        );
+        assert_eq!(
+            ActionExecutor::handle_input(
+                &mut f.mgr,
+                "deck-1",
+                DeckInput::TouchPointRelease { point_index: 1 }
+            )
+            .unwrap(),
+            vec![DeckEvent::TouchPointReleased {
+                deck_id: "deck-1".into(),
+                point_index: 1
+            }]
         );
     }
 
