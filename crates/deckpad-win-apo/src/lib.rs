@@ -14,7 +14,11 @@ pub mod protocol;
 pub mod registry;
 pub mod shm;
 
-pub use com::{DllCanUnloadNow, DllGetClassObject, DllRegisterServer, DllUnregisterServer};
+pub use apo_object::apo_mapping_name;
+pub use com::{
+    DllCanUnloadNow, DllGetClassObject, DllRegisterServer, DllUnregisterServer,
+    register_server_with, unregister_server_with,
+};
 pub use processor::{
     ApoProcessor, BufferFlag, MAX_MIC_AMP_DB, SOFT_CLIP_KNEE, mic_gain_from_db, soft_clip,
 };

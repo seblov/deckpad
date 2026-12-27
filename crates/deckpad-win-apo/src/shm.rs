@@ -72,6 +72,33 @@ mod windows_impl {
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn InitializeSecurityDescriptor(
+            p_security_descriptor: *mut c_void,
+            dw_revision: u32,
+        ) -> i32;
+        fn SetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            b_dacl_present: i32,
+            p_dacl: *const c_void,
+            b_dacl_defaulted: i32,
+        ) -> i32;
+    }
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    /// 64-byte buffer matching `SECURITY_DESCRIPTOR` (40 bytes on x64, 20 on x86).
+    #[repr(C, align(8))]
+    struct RawSecurityDescriptor([u8; 64]);
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateFileMappingW(
@@ -151,6 +178,33 @@ mod windows_impl {
             let total = mapping_size(capacity_samples)?;
             let wide = wide_name(name);
 
+            let mut raw_sd = RawSecurityDescriptor([0u8; 64]);
+            let sa = SecurityAttributes {
+                n_length: size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: raw_sd.0.as_mut_ptr().cast::<c_void>(),
+                b_inherit_handle: 0,
+            };
+            // Give the named mapping a permissive NULL DACL so both the user-session
+            // daemon and `audiodg.exe` (LOCAL SERVICE) can open it.
+            // SAFETY: `raw_sd` is an 8-byte aligned 64-byte buffer, larger than
+            // `SECURITY_DESCRIPTOR` on all Windows architectures.
+            let sa_ptr = unsafe {
+                let ok_init = InitializeSecurityDescriptor(
+                    sa.lp_security_descriptor,
+                    SECURITY_DESCRIPTOR_REVISION,
+                );
+                let ok_dacl = if ok_init != 0 {
+                    SetSecurityDescriptorDacl(sa.lp_security_descriptor, 1, ptr::null(), 0)
+                } else {
+                    0
+                };
+                if ok_dacl != 0 {
+                    ptr::addr_of!(sa).cast::<c_void>()
+                } else {
+                    ptr::null()
+                }
+            };
+
             // SAFETY: INVALID_HANDLE_VALUE selects pagefile-backed shared memory;
             // `wide` is NUL-terminated and valid for the call. SetLastError(0)
             // makes the ERROR_ALREADY_EXISTS check below deterministic.
@@ -158,7 +212,7 @@ mod windows_impl {
                 SetLastError(0);
                 CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
-                    ptr::null(),
+                    sa_ptr,
                     PAGE_READWRITE,
                     (total >> 32) as u32,
                     total as u32,
@@ -202,6 +256,30 @@ mod windows_impl {
                 slots,
                 capacity_samples,
             })
+        }
+
+        /// Creates a new named mapping, or opens an existing compatible mapping
+        /// if another handle already owns `name` with the same sample rate and
+        /// channel count.
+        pub fn create_or_open(
+            name: &str,
+            sample_rate: u32,
+            channels: u16,
+            capacity_samples: u32,
+        ) -> Result<Self, ShmError> {
+            match Self::create(name, sample_rate, channels, capacity_samples) {
+                Ok(mapping) => Ok(mapping),
+                Err(ShmError::AlreadyExists) => {
+                    let existing = Self::open(name)?;
+                    let header = existing.header();
+                    if header.sample_rate() == sample_rate && header.channels() == channels {
+                        Ok(existing)
+                    } else {
+                        Err(ShmError::AlreadyExists)
+                    }
+                }
+                Err(err) => Err(err),
+            }
         }
 
         /// Opens an existing mapping by name and validates its header.
@@ -326,6 +404,16 @@ mod windows_impl {
             self.ring().map_or(0, |ring| ring.push_samples(samples))
         }
 
+        /// Consumer: drops all buffered samples and returns the count drained.
+        pub fn drain(&self) -> usize {
+            self.ring().map_or(0, |ring| ring.drain())
+        }
+
+        /// Bumps the header's monotonic heartbeat/generation counter.
+        pub fn bump_sequence(&self) -> u64 {
+            self.header().bump_sequence()
+        }
+
         /// Consumer: processes one interleaved block through the mapped ring.
         pub fn process_block(
             &self,
@@ -417,6 +505,27 @@ mod fallback_impl {
             })
         }
 
+        pub fn create_or_open(
+            name: &str,
+            sample_rate: u32,
+            channels: u16,
+            capacity_samples: u32,
+        ) -> Result<Self, ShmError> {
+            match Self::create(name, sample_rate, channels, capacity_samples) {
+                Ok(mapping) => Ok(mapping),
+                Err(ShmError::AlreadyExists) => {
+                    let existing = Self::open(name)?;
+                    let header = existing.header();
+                    if header.sample_rate() == sample_rate && header.channels() == channels {
+                        Ok(existing)
+                    } else {
+                        Err(ShmError::AlreadyExists)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+
         pub fn open(name: &str) -> Result<Self, ShmError> {
             let guard = registry().lock().unwrap_or_else(|poison| poison.into_inner());
             let mapping = Arc::clone(guard.get(name).ok_or(ShmError::NotFound)?);
@@ -437,6 +546,14 @@ mod fallback_impl {
 
         pub fn push_samples(&self, samples: &[f32]) -> usize {
             self.mapping.storage.ring().push_samples(samples)
+        }
+
+        pub fn drain(&self) -> usize {
+            self.mapping.storage.ring().drain()
+        }
+
+        pub fn bump_sequence(&self) -> u64 {
+            self.header().bump_sequence()
         }
 
         pub fn process_block(
@@ -611,5 +728,30 @@ mod tests {
         assert!(!ShmError::Os(5).to_string().is_empty());
         assert!(!ShmError::Protocol(ApoError::InvalidMagic).to_string().is_empty());
         assert!(std::error::Error::source(&ShmError::Protocol(ApoError::InvalidMagic)).is_some());
+    }
+
+    #[test]
+    fn shared_mapping_create_or_open_and_drain() {
+        let name = unique_name();
+        let first = SharedApoMapping::create_or_open(&name, 48_000, 2, 16).unwrap();
+        let second = SharedApoMapping::create_or_open(&name, 48_000, 2, 16).unwrap();
+        assert_eq!(second.header().sample_rate(), 48_000);
+        assert_eq!(second.header().channels(), 2);
+
+        // Format mismatch on existing mapping returns AlreadyExists.
+        assert!(matches!(
+            SharedApoMapping::create_or_open(&name, 44_100, 2, 16),
+            Err(ShmError::AlreadyExists)
+        ));
+        assert!(matches!(
+            SharedApoMapping::create_or_open(&name, 48_000, 1, 16),
+            Err(ShmError::AlreadyExists)
+        ));
+
+        assert_eq!(first.push_samples(&[0.1, 0.2, 0.3, 0.4]), 4);
+        assert_eq!(second.drain(), 4);
+        assert_eq!(first.ring().unwrap().available_samples(), 0);
+        assert_eq!(first.bump_sequence(), 1);
+        assert_eq!(second.header().sequence(), 1);
     }
 }

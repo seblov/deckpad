@@ -251,3 +251,86 @@ fn loads_full_featured_spl_fixture_into_daemon_state() {
     assert_eq!(engine.status(), deckpad_audio::PlaybackStatus::Stopped);
     assert_eq!(engine.active_voice_count(), 0);
 }
+
+#[test]
+fn daemon_streams_mic_routed_playback_into_windows_apo_sink_and_deactivates_on_stop() {
+    use deckpad_audio::{
+        MicInjectionMode, WindowsApoSink, render_and_push_to_mic_sink,
+    };
+    use std::sync::Arc;
+
+    let wav = tone_wav(0.1);
+    let mut state = state_with_sound(wav.clone(), SoundEdit::default());
+
+    let mapping_name = format!(
+        "Local\\DeckPadDaemonApoIt_{}_{}",
+        std::process::id(),
+        NEXT_WAV.fetch_add(1, Ordering::Relaxed)
+    );
+    let sink = Arc::new(WindowsApoSink::create(&mapping_name, 48_000, 2, 4096).unwrap());
+    state.attach_mic_sink(Arc::clone(&sink) as Arc<dyn deckpad_audio::MicInjectionSink>);
+    assert_eq!(
+        state.mic_injection_mode(),
+        MicInjectionMode::WindowsApo {
+            mapping_name: mapping_name.clone()
+        }
+    );
+
+    // SpeakersOnly does not activate or push into the APO ring.
+    assert!(state.play_sound_index(1, Some(RoutingTarget::SpeakersOnly)));
+    {
+        let mut engine = state.playback_engine.lock().unwrap();
+        let (frames, pushed) = render_and_push_to_mic_sink(&mut engine, sink.as_ref(), 64);
+        assert_eq!(frames, 64);
+        assert_eq!(pushed, 0);
+    }
+    assert!(!sink.is_active());
+    assert_eq!(sink.available_samples(), 0);
+
+    // MicOnly streams live PCM into the APO ring and marks the header active.
+    assert!(state.play_sound_index(1, Some(RoutingTarget::MicOnly)));
+    {
+        let mut engine = state.playback_engine.lock().unwrap();
+        let (frames, pushed) = render_and_push_to_mic_sink(&mut engine, sink.as_ref(), 64);
+        assert_eq!(frames, 64);
+        assert_eq!(pushed, 128);
+    }
+    assert!(sink.is_active());
+    assert_eq!(sink.available_samples(), 128);
+    let mut popped = vec![0.0_f32; 128];
+    assert_eq!(sink.pop_samples(&mut popped), 128);
+    assert!(popped.iter().any(|&s| s.abs() > 0.2));
+
+    // Muting mic updates block_voice on the live APO header immediately.
+    state.set_mic_muted(true);
+    assert!(sink.is_block_voice());
+
+    // Pausing and stopping immediately deactivate the APO header.
+    assert!(state.toggle_pause());
+    assert!(!sink.is_active());
+    assert!(state.toggle_pause());
+    assert!(sink.is_active());
+
+    state.stop_playback();
+    assert!(!sink.is_active());
+
+    let _ = fs::remove_file(&wav);
+}
+
+#[test]
+fn daemon_configure_mic_sink_falls_back_cleanly_when_apo_unregistered() {
+    use deckpad_audio::MicInjectionMode;
+
+    let mut state = DaemonState::default();
+    state.config.audio.windows_allow_virtual_fallback = true;
+    let mode = state
+        .configure_mic_sink()
+        .expect("fallback should succeed when allowed");
+    assert!(
+        matches!(
+            mode,
+            MicInjectionMode::FallbackCpal { .. } | MicInjectionMode::WindowsApo { .. }
+        ),
+        "unexpected mic injection mode: {mode:?}"
+    );
+}

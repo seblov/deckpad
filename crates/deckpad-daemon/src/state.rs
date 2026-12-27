@@ -4,7 +4,8 @@ use crate::deck_hw::is_elgato_streamdeck_running;
 use crate::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyDispatcher, HotkeyTarget};
 use crate::ptt::{MockPttDriver, PttController, PttDriver, PttMode};
 use deckpad_audio::{
-    CpalBackend, Envelope, FadeCurve, PlaybackConfig, PlaybackEngine, SoundClip, apply_gain,
+    CpalBackend, Envelope, FadeCurve, MicControlState, MicInjectionMode, MicInjectionSink,
+    PlaybackConfig, PlaybackEngine, SoundClip, apply_gain, create_windows_apo_sink_or_fallback,
     db_to_linear, decode_file, linear_to_db, routes_mic,
 };
 use deckpad_core::config::AppConfig;
@@ -158,6 +159,8 @@ pub struct DaemonState {
     pub audio_error: Option<String>,
     /// Live speaker output backend, attached by the daemon process for hot-switching.
     pub cpal_backend: Option<Arc<Mutex<CpalBackend>>>,
+    /// Optional live microphone injection sink (Windows APO shared memory or fallback).
+    pub mic_sink: Option<Arc<dyn MicInjectionSink>>,
     /// Last brightness percent set per deck.
     deck_brightness: HashMap<String, u8>,
     previously_played: Option<u32>,
@@ -219,6 +222,7 @@ impl DaemonState {
             audio_stream_active: false,
             audio_error: None,
             cpal_backend: None,
+            mic_sink: None,
             deck_brightness: HashMap::new(),
             previously_played: None,
             rng_state: seed_rng(),
@@ -237,6 +241,70 @@ impl DaemonState {
         state.categories = categories;
         state.rebuild_hotkey_bindings();
         state
+    }
+
+    /// Attach a microphone injection sink to the daemon state and live CPAL backend (if any).
+    pub fn attach_mic_sink(&mut self, sink: Arc<dyn MicInjectionSink>) {
+        if let Some(prev) = self.mic_sink.as_ref() {
+            prev.deactivate();
+        }
+        if let Some(backend) = self.cpal_backend.as_ref() {
+            backend
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .set_mic_sink(Some(Arc::clone(&sink)));
+        }
+        self.mic_sink = Some(sink);
+    }
+
+    /// Configure the microphone injection sink from the current audio configuration
+    /// (Windows APO shared memory when registered and available, otherwise CPAL fallback).
+    pub fn configure_mic_sink(&mut self) -> Result<MicInjectionMode, String> {
+        let (sample_rate, channels) = {
+            let engine = self.engine();
+            let cfg = engine.config();
+            (cfg.sample_rate.max(1), cfg.channels.max(1))
+        };
+        let sink = create_windows_apo_sink_or_fallback(
+            self.config.audio.input_device.as_deref(),
+            sample_rate,
+            channels,
+            self.config.audio.windows_allow_virtual_fallback,
+        )
+        .map_err(|err| err.to_string())?;
+        let mode = sink.mode();
+        self.attach_mic_sink(sink);
+        Ok(mode)
+    }
+
+    /// Active microphone injection transport mode.
+    pub fn mic_injection_mode(&self) -> MicInjectionMode {
+        match self.mic_sink.as_ref() {
+            Some(sink) => sink.mode(),
+            None => MicInjectionMode::Disabled,
+        }
+    }
+
+    fn sync_mic_sink_control(&self) {
+        let Some(sink) = self.mic_sink.as_ref() else {
+            return;
+        };
+        let active = self.playback.status == PlayStatus::Playing && routes_mic(self.routing);
+        if active {
+            let (block_voice, mic_amp_db) = {
+                let engine = self.engine();
+                let cfg = engine.config();
+                (cfg.block_voice, cfg.mic_amp_db)
+            };
+            sink.update_control(MicControlState {
+                active: true,
+                block_voice,
+                mic_amp_db,
+                sound_gain: 1.0,
+            });
+        } else {
+            sink.deactivate();
+        }
     }
 
     /// Install the PTT driver used for synthetic key injection (e.g. `SendInput` on Windows).
@@ -260,6 +328,7 @@ impl DaemonState {
         self.sync_ptt();
         self.rebuild_hotkey_bindings();
         self.engine().config_mut().block_voice = block_voice;
+        self.sync_mic_sink_control();
     }
 
     /// Persist `config` to `config_path` when one is configured, logging failures.
@@ -381,8 +450,11 @@ impl DaemonState {
     pub fn set_mic_muted(&mut self, muted: bool) {
         self.mic_muted = muted;
         let block_voice = muted || self.config.audio.mute_mic_during_playback;
-        let mut engine = self.engine();
-        engine.config_mut().block_voice = block_voice;
+        {
+            let mut engine = self.engine();
+            engine.config_mut().block_voice = block_voice;
+        }
+        self.sync_mic_sink_control();
     }
 
     fn sync_engine_volume(&mut self) {
@@ -736,6 +808,9 @@ impl DaemonState {
     pub fn stop_playback(&mut self) {
         self.playback = PlaybackState::default();
         self.engine().stop();
+        if let Some(sink) = self.mic_sink.as_ref() {
+            sink.deactivate();
+        }
         self.sync_ptt();
     }
 
@@ -755,6 +830,7 @@ impl DaemonState {
         };
         if changed {
             self.engine().toggle_pause();
+            self.sync_mic_sink_control();
         }
         changed
     }
