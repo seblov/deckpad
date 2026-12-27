@@ -550,7 +550,7 @@ mod tests {
                 pages: vec![DeckPage {
                     id: Uuid::new_v4(),
                     name: "Main".into(),
-                    keys: StdBTreeMap::new(),
+                    keys: StdBTreeMap::new(), dials: Default::default()
                 }],
             },
         )

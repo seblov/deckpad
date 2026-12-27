@@ -455,6 +455,7 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
             id: page_id,
             name: page_name,
             keys,
+            dials: BTreeMap::new(),
         });
         cursor += 1;
     }
@@ -464,6 +465,7 @@ fn import_sd_profile_dir(profile_dir: &Path) -> Result<DeckProfile, ElgatoProfil
             id: Uuid::new_v4(),
             name: "Page 1".into(),
             keys: BTreeMap::new(),
+            dials: BTreeMap::new(),
         });
     }
 

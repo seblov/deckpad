@@ -304,17 +304,17 @@ mod tests {
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Main".into(),
-                    keys: main_keys,
+                    keys: main_keys, dials: Default::default()
                 },
                 DeckPage {
                     id: folder_a,
                     name: "Folder A".into(),
-                    keys: folder_a_keys,
+                    keys: folder_a_keys, dials: Default::default()
                 },
                 DeckPage {
                     id: folder_b,
                     name: "Folder B".into(),
-                    keys: folder_b_keys,
+                    keys: folder_b_keys, dials: Default::default()
                 },
             ],
         };

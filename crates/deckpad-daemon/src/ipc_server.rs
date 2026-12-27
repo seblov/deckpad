@@ -204,6 +204,15 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
         DaemonCommand::GetRecordingStatus => {
             DaemonResponse::RecordingStatus(state.recording_status())
         }
+        DaemonCommand::ListPlugins
+        | DaemonCommand::RescanPlugins
+        | DaemonCommand::InstallPlugin { .. }
+        | DaemonCommand::StartPlugin { .. }
+        | DaemonCommand::StopPlugin { .. }
+        | DaemonCommand::TriggerPluginAction { .. }
+        | DaemonCommand::GetPluginKeyStates => {
+            DaemonResponse::Error("plugin host not yet wired".into())
+        }
     }
 }
 
@@ -1117,6 +1126,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
                 keys,
+                dials: Default::default(),
             }],
         };
         state.decks.register_deck(
@@ -1233,7 +1243,7 @@ mod tests {
             pages: vec![DeckPage {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
-                keys: BTreeMap::new(),
+                keys: BTreeMap::new(), dials: Default::default()
             }],
         };
         state
@@ -1678,12 +1688,12 @@ mod tests {
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Home".into(),
-                    keys: page0_keys,
+                    keys: page0_keys, dials: Default::default()
                 },
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Folder".into(),
-                    keys: page1_keys,
+                    keys: page1_keys, dials: Default::default()
                 },
             ],
         };
@@ -1784,12 +1794,12 @@ mod tests {
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Home".into(),
-                    keys: BTreeMap::new(),
+                    keys: BTreeMap::new(), dials: Default::default()
                 },
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Folder".into(),
-                    keys: BTreeMap::new(),
+                    keys: BTreeMap::new(), dials: Default::default()
                 },
             ],
         };
@@ -1954,12 +1964,12 @@ mod tests {
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Home".into(),
-                    keys: page0_keys,
+                    keys: page0_keys, dials: Default::default()
                 },
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Folder".into(),
-                    keys: page1_keys,
+                    keys: page1_keys, dials: Default::default()
                 },
             ],
         };

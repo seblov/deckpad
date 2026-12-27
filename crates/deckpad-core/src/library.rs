@@ -588,7 +588,7 @@ mod tests {
                 pages: vec![DeckPage {
                     id: Uuid::new_v4(),
                     name: "Main".to_string(),
-                    keys: Default::default(),
+                    keys: Default::default(), dials: Default::default()
                 }],
             }],
             bindings: Default::default(),

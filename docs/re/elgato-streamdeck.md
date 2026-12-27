@@ -111,3 +111,26 @@ To provide native, full-featured Stream Deck control without requiring Elgato's 
 2. **Hardware Page & Folder Execution:** Pressing a folder (`SwitchPage` / `OpenFolder`) or `Back` (`NavigateBack` / `SwitchPage`) key on physical hardware updates the active page in `deckpad-daemon` and immediately re-uploads all key LCD images (blanking empty slots so stale icons never ghost).
 3. **Visual Key Icons & Folder UX:** Both the GUI grid and physical LCDs render each key's icon (`icon_path`) + label + active/mute state; folders open via clicking/breadcrumbs instead of cramming all child folders into a flat tab bar.
 4. **Direct Soundboard-to-Deck Binding:** Right-clicking any sound in the Soundboard list allows selecting target Stream Deck, target page/folder, and visual key slot to bind and immediately upload to hardware.
+
+---
+
+## 6. Plugin Runtime & WebSocket Host Protocol (SDK v2 / v3)
+
+Derived from clean-room REA inspection of `StreamDeck.exe` (7.1) and local `.sdPlugin` manifests.
+
+### Plugin Bundle Layout & Discovery
+- **Directories:** Built-in plugins live in `<InstallDir>/Plugins/*.sdPlugin`; user plugins live in `%APPDATA%/Elgato/StreamDeck/Plugins/*.sdPlugin` (Windows) or `~/Library/Application Support/com.elgato.StreamDeck/Plugins/*.sdPlugin` (macOS). Distributable archives use `.streamDeckPlugin` (ZIP containing one `<reverse.dns>.sdPlugin/` root folder).
+- **Manifest (`manifest.json`):** Standard SDK v2/v3 bundles contain plain UTF-8 JSON with `UUID`, `Name`, `Author`, `Version`, `Description`, `Category`, `Icon`, `CodePath`, `CodePathWin`, `CodePathMac`, `Nodejs` (`{ "Version": "20" }`), `SDKVersion` (`2` or `3`), `PropertyInspectorPath`, and `Actions[]` (`UUID`, `Name`, `Tooltip`, `Icon`, `Controllers`, `States`, `Encoder`, `SupportedInMultiActions`).
+- **Marketplace Encryption Note:** Stream Deck 7.x Marketplace-installed plugins may wrap `manifest.json` with an `ELGATO` binary header; clean-room hosts must detect this header gracefully and report Marketplace-encrypted bundles rather than failing to scan open `.sdPlugin` bundles.
+
+### Process Launch Contract
+The host binds a localhost WebSocket server (`ws://127.0.0.1:<port>`) and spawns each plugin's `CodePathWin`/`CodePathMac`/`CodePath` (or `node <CodePath>` for `.js`/`.mjs`/`.cjs` SDK v3 bundles) with CLI arguments:
+```text
+-port <port> -pluginUUID <uuid> -registerEvent registerPlugin -info <json>
+```
+The `-info` JSON supplies `application` (platform, version, language), `plugin` (uuid, version), `devicePixelRatio`, `colors`, and `devices[]` (`id`, `name`, `size: { columns, rows }`, `type`).
+
+### WebSocket JSON Event Protocol
+- **Registration:** Plugin sends `{ "event": "registerPlugin", "uuid": "<pluginUUID>" }` (or `registerPropertyInspector` for Property Inspector views).
+- **Host → Plugin Events:** `willAppear`, `willDisappear`, `keyDown`, `keyUp`, `dialDown`, `dialUp`, `dialRotate`, `touchTap`, `titleParametersDidChange`, `didReceiveSettings`, `didReceiveGlobalSettings`, `deviceDidConnect`, `deviceDidDisconnect`, `applicationDidLaunch`, `applicationDidTerminate`, `systemDidWakeUp`, `propertyInspectorDidAppear`, `propertyInspectorDidDisappear`, `sendToPlugin`.
+- **Plugin → Host Commands:** `setTitle`, `setImage` (base64 data URI), `setState`, `setSettings`, `getSettings`, `setGlobalSettings`, `getGlobalSettings`, `showAlert`, `showOk`, `openUrl`, `logMessage`, `switchToProfile`, `setFeedback`, `setFeedbackLayout`, `setTriggerDescription`, `sendToPropertyInspector`.

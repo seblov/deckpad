@@ -228,6 +228,10 @@ pub fn action_summary(action: &DeckAction) -> String {
         }
         DeckAction::TypeText { .. } => "Type Text".into(),
         DeckAction::Delay { millis } => format!("Delay {millis} ms"),
+        DeckAction::MultiActionSwitch { .. } => "Multi-Action Switch".into(),
+        DeckAction::RandomAction { actions } => format!("Random ({} actions)", actions.len()),
+        DeckAction::SetBrightness { percent } => format!("Brightness {percent}%"),
+        DeckAction::SleepDeck => "Sleep Deck".into(),
         DeckAction::MultiAction { actions } => format!("Multi-Action ({})", actions.len()),
         DeckAction::MediaControl(key) => format!("Media {key:?}"),
         DeckAction::Obs(_) => "OBS Action".into(),
@@ -1216,7 +1220,7 @@ impl DeckPadApp {
             profile.pages.push(DeckPage {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
-                keys: BTreeMap::new(),
+                keys: BTreeMap::new(), dials: Default::default()
             });
         }
         let active_page = if active_page < profile.pages.len() {
@@ -2288,7 +2292,7 @@ impl DeckPadApp {
             profile.pages.push(DeckPage {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
-                keys: BTreeMap::new(),
+                keys: BTreeMap::new(), dials: Default::default()
             });
         }
         self.deck.register_deck(
@@ -2570,6 +2574,23 @@ impl DeckPadApp {
                 match ActionExecutor::execute_action(&mut self.deck, VIRTUAL_DECK_ID, &action) {
                     Ok(events) => self.process_deck_events(events),
                     Err(err) => self.notice = err.to_string(),
+                }
+            }
+            DeckAction::SetBrightness { percent } => {
+                self.set_deck_brightness(percent);
+            }
+            DeckAction::SleepDeck => {
+                self.set_deck_brightness(0);
+                self.notice = "Deck sleeping (brightness set to 0%)".into();
+            }
+            DeckAction::MultiActionSwitch { state_a, .. } => {
+                for step in state_a {
+                    self.execute_action(step);
+                }
+            }
+            DeckAction::RandomAction { actions } => {
+                if let Some(first) = actions.into_iter().next() {
+                    self.execute_action(first);
                 }
             }
             DeckAction::OpenUrl { url } => {
@@ -3392,12 +3413,12 @@ fn default_profile(kind: DeckDeviceKind, sounds: &[Sound], sound_ids: &[SoundId]
             DeckPage {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
-                keys: main_keys,
+                keys: main_keys, dials: Default::default()
             },
             DeckPage {
                 id: sounds_page_id,
                 name: "Sounds".into(),
-                keys: sound_keys,
+                keys: sound_keys, dials: Default::default()
             },
         ],
     }
@@ -3411,7 +3432,7 @@ fn empty_deck_profile(kind: DeckDeviceKind, name: &str) -> DeckProfile {
         pages: vec![DeckPage {
             id: Uuid::new_v4(),
             name: "Main".into(),
-            keys: BTreeMap::new(),
+            keys: BTreeMap::new(), dials: Default::default()
         }],
     }
 }
@@ -4400,7 +4421,7 @@ mod tests {
             .push(DeckPage {
                 id: Uuid::new_v4(),
                 name: "Folder A".into(),
-                keys: BTreeMap::new(),
+                keys: BTreeMap::new(), dials: Default::default()
             });
         assert_eq!(app.current_page_index(), 0);
         app.selected_key = Some(3);
@@ -4453,7 +4474,7 @@ mod tests {
         profile.pages.push(DeckPage {
             id: Uuid::new_v4(),
             name: "Folder A".into(),
-            keys: BTreeMap::new(),
+            keys: BTreeMap::new(), dials: Default::default()
         });
         profile.pages[0].keys.insert(
             2,
@@ -4504,7 +4525,7 @@ mod tests {
         profile.pages.push(DeckPage {
             id: Uuid::new_v4(),
             name: "Folder A".into(),
-            keys: BTreeMap::new(),
+            keys: BTreeMap::new(), dials: Default::default()
         });
         profile.pages[0]
             .keys
@@ -4729,12 +4750,12 @@ mod tests {
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Main".into(),
-                    keys: main_keys,
+                    keys: main_keys, dials: Default::default()
                 },
                 DeckPage {
                     id: Uuid::new_v4(),
                     name: "Folder A".into(),
-                    keys: folder_keys,
+                    keys: folder_keys, dials: Default::default()
                 },
             ],
         };
@@ -4807,7 +4828,7 @@ mod tests {
         app.physical_profiles.get_mut("deck-xl").unwrap().pages.push(DeckPage {
             id: Uuid::new_v4(),
             name: "Folder A".into(),
-            keys: BTreeMap::new(),
+            keys: BTreeMap::new(), dials: Default::default()
         });
 
         app.open_bind_sound_modal(1);

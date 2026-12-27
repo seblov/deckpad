@@ -206,6 +206,87 @@ pub enum DaemonCommand {
     },
     /// Query live recording state, peak meter, and elapsed duration in milliseconds.
     GetRecordingStatus,
+    /// List all discovered Elgato `.sdPlugin` bundles and their runtime status.
+    ListPlugins,
+    /// Rescan plugin directories on disk for newly added/removed `.sdPlugin` bundles.
+    RescanPlugins,
+    /// Install a `.sdPlugin` directory or `.streamDeckPlugin` archive into DeckPad's plugins folder.
+    InstallPlugin {
+        source_path: PathBuf,
+    },
+    /// Start an installed `.sdPlugin` process under the localhost WebSocket plugin host.
+    StartPlugin {
+        plugin_id: String,
+    },
+    /// Stop a running `.sdPlugin` process.
+    StopPlugin {
+        plugin_id: String,
+    },
+    /// Dispatch a keyDown/keyUp event to a running plugin action.
+    TriggerPluginAction {
+        action_uuid: String,
+        context: String,
+        #[serde(default)]
+        settings: serde_json::Value,
+        #[serde(default)]
+        is_key_up: bool,
+    },
+    /// Query dynamic key visual overrides (title, state, alert/ok) pushed by running plugins.
+    GetPluginKeyStates,
+}
+
+/// Action metadata exposed by an installed `.sdPlugin` manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcPluginAction {
+    pub uuid: String,
+    pub name: String,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    #[serde(default)]
+    pub icon_path: Option<PathBuf>,
+    #[serde(default)]
+    pub controllers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub supported_in_multi_actions: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Summary of an installed `.sdPlugin` bundle exposed over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcPluginInfo {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub description: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    pub path: PathBuf,
+    pub sdk_version: u32,
+    pub running: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<IpcPluginAction>,
+}
+
+/// Dynamic visual state pushed by a running plugin for a specific key context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IpcPluginKeyState {
+    pub context: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub state: Option<u32>,
+    #[serde(default)]
+    pub alert: bool,
+    #[serde(default)]
+    pub ok: bool,
 }
 
 /// Recording capture source exposed over IPC.
@@ -292,6 +373,9 @@ pub enum DaemonResponse {
         duration_ms: u64,
         sound_id: Option<SoundId>,
     },
+    Plugins(Vec<IpcPluginInfo>),
+    PluginInstalled(IpcPluginInfo),
+    PluginKeyStates(Vec<IpcPluginKeyState>),
     Error(String),
 }
 
@@ -508,7 +592,7 @@ mod tests {
                     pages: vec![crate::deck::DeckPage {
                         id: uuid::Uuid::new_v4(),
                         name: "Main".to_string(),
-                        keys: std::collections::BTreeMap::new(),
+                        keys: std::collections::BTreeMap::new(), dials: Default::default()
                     }],
                 },
             },

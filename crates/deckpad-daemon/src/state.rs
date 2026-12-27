@@ -2039,6 +2039,7 @@ mod tests {
                 id: uuid::Uuid::new_v4(),
                 name: "Main".into(),
                 keys,
+                dials: Default::default(),
             }],
         });
         let transport = MemoryTransport::new();
@@ -2060,7 +2061,7 @@ mod tests {
                     pages: vec![DeckPage {
                         id: uuid::Uuid::new_v4(),
                         name: "Main".into(),
-                        keys: Default::default(),
+                        keys: Default::default(), dials: Default::default()
                     }],
                 },
             )
@@ -2202,7 +2203,7 @@ mod tests {
             pages: vec![DeckPage {
                 id: uuid::Uuid::new_v4(),
                 name: "Main".into(),
-                keys: Default::default(),
+                keys: Default::default(), dials: Default::default()
             }],
         };
         state
@@ -2242,6 +2243,7 @@ mod tests {
                 id: uuid::Uuid::new_v4(),
                 name: "Main".into(),
                 keys,
+                dials: Default::default(),
             }],
         }
     }

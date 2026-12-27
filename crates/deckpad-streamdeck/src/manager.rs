@@ -125,7 +125,7 @@ impl DeckManager {
             pages: vec![DeckPage {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
-                keys: BTreeMap::new(),
+                keys: BTreeMap::new(), dials: Default::default()
             }],
         };
         let deck = ConnectedDeck {
@@ -169,7 +169,7 @@ impl DeckManager {
                 pages: vec![DeckPage {
                     id: Uuid::new_v4(),
                     name: "Main".into(),
-                    keys: BTreeMap::new(),
+                    keys: BTreeMap::new(), dials: Default::default()
                 }],
             };
             let deck = ConnectedDeck {
@@ -594,7 +594,7 @@ mod tests {
                 .map(|name| DeckPage {
                     id: Uuid::new_v4(),
                     name: (*name).into(),
-                    keys: BTreeMap::new(),
+                    keys: BTreeMap::new(), dials: Default::default()
                 })
                 .collect(),
         }
@@ -631,6 +631,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 name: "Main".into(),
                 keys,
+                dials: Default::default(),
             }],
         };
         mgr.register_deck(

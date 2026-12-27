@@ -98,6 +98,21 @@ pub enum DeckAction {
     MultiAction {
         actions: Vec<DeckAction>,
     },
+    /// Toggle between two action sequences on alternating presses (`routine2`).
+    MultiActionSwitch {
+        state_a: Vec<DeckAction>,
+        state_b: Vec<DeckAction>,
+    },
+    /// Execute one randomly chosen sub-action (`multiactions.random`).
+    RandomAction {
+        actions: Vec<DeckAction>,
+    },
+    /// Set hardware Stream Deck LCD brightness (`0..=100`).
+    SetBrightness {
+        percent: u8,
+    },
+    /// Blank Stream Deck LCDs until the next physical key press (`system.sleep`).
+    SleepDeck,
     MediaControl(MediaKey),
     Obs(ObsAction),
     /// Preserves any third-party Elgato Stream Deck plugin action across profile import/export.
@@ -135,6 +150,21 @@ pub struct DeckKey {
     pub action: DeckAction,
 }
 
+/// Rotary dial + touchstrip binding for Stream Deck+ encoders (indices 0..4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DialBinding {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub turn_cw: Option<Box<DeckAction>>,
+    #[serde(default)]
+    pub turn_ccw: Option<Box<DeckAction>>,
+    #[serde(default)]
+    pub press: Option<Box<DeckAction>>,
+    #[serde(default)]
+    pub touch_tap: Option<Box<DeckAction>>,
+}
+
 /// A single page of keys within a profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct DeckPage {
@@ -142,6 +172,9 @@ pub struct DeckPage {
     pub name: String,
     /// Map of 0-based key index -> key configuration.
     pub keys: BTreeMap<usize, DeckKey>,
+    /// Map of 0-based rotary dial index -> encoder configuration (Stream Deck+).
+    #[serde(default)]
+    pub dials: BTreeMap<usize, DialBinding>,
 }
 
 /// A named deck profile shared between physical Stream Decks and virtual in-app grids.
