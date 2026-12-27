@@ -18,6 +18,7 @@ enum RowAction {
     Select,
     Play,
     Edit,
+    BindToDeck,
 }
 
 struct SoundColumns {
@@ -300,6 +301,7 @@ impl DeckPadApp {
                             RowAction::Select => self.selected_sound = Some(index),
                             RowAction::Play => self.play_sound(index),
                             RowAction::Edit => self.open_clip_editor(index),
+                            RowAction::BindToDeck => self.open_bind_sound_modal(index),
                         }
                     }
                 }
@@ -797,7 +799,7 @@ fn draw_sound_row(
     active: bool,
     selected: bool,
 ) -> Option<RowAction> {
-    let (rect, _) = ui.allocate_exact_size(
+    let (rect, row_response) = ui.allocate_exact_size(
         Vec2::new(width, theme::TABLE_ROW_HEIGHT),
         Sense::hover(),
     );
@@ -869,6 +871,20 @@ fn draw_sound_row(
         .inner;
 
     let mut action = None;
+    row_response.container_context_menu(|ui| {
+        if ui.button("Bind to Stream Deck Key...").clicked() {
+            action = Some(RowAction::BindToDeck);
+            ui.close();
+        }
+        if ui.button("Play").clicked() {
+            action = Some(RowAction::Play);
+            ui.close();
+        }
+        if ui.button("Edit Clip").clicked() {
+            action = Some(RowAction::Edit);
+            ui.close();
+        }
+    });
     if name_response.clicked() {
         action = Some(RowAction::Select);
     }
@@ -975,12 +991,16 @@ mod tests {
         }
 
         fn click(&mut self, pos: Pos2) -> Vec<Option<RowAction>> {
+            self.click_with(pos, PointerButton::Primary)
+        }
+
+        fn click_with(&mut self, pos: Pos2, button: PointerButton) -> Vec<Option<RowAction>> {
             self.render(Vec::new());
             self.render(vec![
                 Event::PointerMoved(pos),
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button,
                     pressed: true,
                     modifiers: Modifiers::default(),
                 },
@@ -989,7 +1009,7 @@ mod tests {
                 Event::PointerMoved(pos),
                 Event::PointerButton {
                     pos,
-                    button: PointerButton::Primary,
+                    button,
                     pressed: false,
                     modifiers: Modifiers::default(),
                 },
@@ -1016,5 +1036,37 @@ mod tests {
                 "row {row} Edit click, all actions: {edit_actions:?}"
             );
         }
+    }
+
+    #[test]
+    fn soundboard_row_right_click_menu_fires_bind_to_deck() {
+        let mut harness = RowHarness::new(1, 760.0);
+        let row_rect = harness.row_rects[0];
+        let columns = sound_columns(row_rect);
+        harness.click_with(row_rect.center(), PointerButton::Secondary);
+        harness.render(Vec::new());
+        let all_rects = harness.ctx.interactive_rects_last_pass();
+        let mut menu_rects: Vec<Rect> = all_rects
+            .iter()
+            .copied()
+            .filter(|rect| {
+                rect.width() > 80.0
+                    && rect.height() < 60.0
+                    && !rect.contains(columns.play.center())
+                    && !rect.contains(columns.edit.center())
+            })
+            .collect();
+        menu_rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert_eq!(
+            menu_rects.len(),
+            3,
+            "right-clicking a sound row opens its 3-item context menu; rects: {all_rects:?}"
+        );
+        let bind_actions = harness.click(menu_rects[0].center());
+        assert_eq!(
+            bind_actions[0],
+            Some(RowAction::BindToDeck),
+            "first context menu item opens the bind modal, all actions: {bind_actions:?}"
+        );
     }
 }

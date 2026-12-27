@@ -116,6 +116,17 @@ pub struct PhysicalKeyBinding {
     pub sound_index: Option<usize>,
 }
 
+/// State of the modal that binds a soundboard sound to a Stream Deck key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindSoundModalState {
+    pub sound_index: usize,
+    /// `None` targets the in-app virtual deck; `Some(id)` targets a physical deck.
+    pub deck_id: Option<String>,
+    pub page_index: usize,
+    pub key_index: Option<usize>,
+    pub label: String,
+}
+
 /// Stream Deck hardware models selectable for the virtual grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeckModel {
@@ -314,7 +325,18 @@ pub struct DeckPadApp {
     pub physical_decks_loaded: bool,
     pub selected_physical_deck: Option<String>,
     pub deck_brightness: u8,
+    /// Legacy physical key labels kept for backwards-compatible callers.
     pub physical_keys: HashMap<String, BTreeMap<usize, PhysicalKeyBinding>>,
+    /// Full multi-page profiles for physical Stream Decks.
+    pub physical_profiles: HashMap<String, DeckProfile>,
+    /// Active page index per physical Stream Deck.
+    pub physical_pages: HashMap<String, usize>,
+    /// Lazy PNG icon texture cache for imported Stream Deck keys.
+    pub icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// Open modal binding a soundboard sound to a deck key.
+    pub bind_sound_modal: Option<BindSoundModalState>,
+    /// Set when an update requests DeckPad to close so the installer can run.
+    pub pending_exit_for_update: bool,
     settings_loaded: bool,
     pub install_kind: InstallKind,
     pub update_state: UpdateUiState,
@@ -447,6 +469,11 @@ impl DeckPadApp {
             selected_physical_deck: None,
             deck_brightness: 100,
             physical_keys: HashMap::new(),
+            physical_profiles: HashMap::new(),
+            physical_pages: HashMap::new(),
+            icon_textures: HashMap::new(),
+            bind_sound_modal: None,
+            pending_exit_for_update: false,
             settings_loaded: false,
             install_kind: InstallKind::detect(),
             update_state: UpdateUiState::Idle,
@@ -609,9 +636,14 @@ impl DeckPadApp {
                 self.update_rx = None;
             }
             Ok(UpdateTaskResult::Apply(Ok(outcome))) => {
+                let should_exit = outcome.should_exit_app;
                 self.notice = outcome.message.clone();
                 self.update_state = UpdateUiState::Applied(outcome);
                 self.update_rx = None;
+                if should_exit {
+                    self.pending_exit_for_update = true;
+                    self.stop_managed_engine();
+                }
             }
             Ok(UpdateTaskResult::Apply(Err(err))) => {
                 self.update_state = UpdateUiState::Error(err);
@@ -905,6 +937,10 @@ impl DeckPadApp {
         self.elgato_software_running = elgato_running;
         let valid_ids: HashSet<String> = decks.iter().map(|deck| deck.id.clone()).collect();
         self.physical_keys.retain(|deck_id, _| valid_ids.contains(deck_id));
+        self.physical_profiles
+            .retain(|deck_id, _| valid_ids.contains(deck_id));
+        self.physical_pages
+            .retain(|deck_id, _| valid_ids.contains(deck_id));
         self.physical_decks = decks;
         if self
             .selected_physical_deck
@@ -915,9 +951,98 @@ impl DeckPadApp {
             self.selected_key = None;
             self.inspector_synced = None;
         }
+        let deck_meta: Vec<(String, DeckDeviceKind, String)> = self
+            .physical_decks
+            .iter()
+            .map(|deck| (deck.id.clone(), deck.kind, deck.name.clone()))
+            .collect();
+        for (deck_id, kind, name) in deck_meta {
+            if !self.refresh_physical_profile_from_daemon(&deck_id) {
+                self.physical_profiles
+                    .entry(deck_id.clone())
+                    .or_insert_with(|| empty_deck_profile(kind, &name));
+                self.physical_pages.entry(deck_id).or_insert(0);
+            }
+        }
+        let decks = self.physical_decks.clone();
+        self.apply_physical_active_pages(&decks);
         if let Some(deck) = self.selected_physical_deck_info() {
             self.deck_brightness = deck.brightness;
         }
+    }
+
+    /// Apply daemon/hardware active-page changes without reloading profiles or drafts.
+    fn apply_physical_active_pages(&mut self, decks: &[PhysicalDeckInfo]) {
+        for deck in decks {
+            if !self.physical_pages.contains_key(&deck.id) {
+                continue;
+            }
+            if self.physical_pages.get(&deck.id).copied() != Some(deck.active_page) {
+                self.set_physical_active_page(&deck.id, deck.active_page);
+            } else if let Some(info) = self.physical_decks.iter_mut().find(|info| info.id == deck.id)
+            {
+                info.active_page = deck.active_page;
+            }
+        }
+    }
+
+    fn set_physical_active_page(&mut self, deck_id: &str, page_index: usize) {
+        let previous = self.physical_pages.insert(deck_id.to_string(), page_index);
+        if let Some(info) = self.physical_decks.iter_mut().find(|deck| deck.id == deck_id) {
+            info.active_page = page_index;
+        }
+        if previous != Some(page_index)
+            && self.selected_physical_deck.as_deref() == Some(deck_id)
+        {
+            self.selected_key = None;
+            self.inspector_synced = None;
+            self.last_pressed = None;
+        }
+    }
+
+    /// Fetch only a physical deck's active page from the daemon without reloading its profile.
+    fn refresh_physical_page_from_daemon(&mut self, deck_id: &str) {
+        if !self.ipc.is_connected() {
+            return;
+        }
+        if let Some((_, active_page)) = self.ipc.get_deck_profile(deck_id) {
+            self.set_physical_active_page(deck_id, active_page);
+        }
+    }
+
+    /// Fetch a physical deck's persisted profile and active page from the daemon.
+    fn refresh_physical_profile_from_daemon(&mut self, deck_id: &str) -> bool {
+        if !self.ipc.is_connected() {
+            return false;
+        }
+        let Some(deck) = self
+            .physical_decks
+            .iter()
+            .find(|deck| deck.id == deck_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some((profile, active_page)) = self.ipc.get_deck_profile(deck_id) else {
+            return false;
+        };
+        let mut profile =
+            profile.unwrap_or_else(|| empty_deck_profile(deck.kind, &deck.name));
+        if profile.pages.is_empty() {
+            profile.pages.push(DeckPage {
+                id: Uuid::new_v4(),
+                name: "Main".into(),
+                keys: BTreeMap::new(),
+            });
+        }
+        let active_page = if active_page < profile.pages.len() {
+            active_page
+        } else {
+            0
+        };
+        self.physical_profiles.insert(deck_id.to_string(), profile);
+        self.set_physical_active_page(deck_id, active_page);
+        true
     }
 
     pub fn load_physical_decks(&mut self) -> bool {
@@ -978,6 +1103,15 @@ impl DeckPadApp {
         self.inspector_synced = None;
         self.inspector_sound = None;
         self.last_pressed = None;
+        if let Some(selected_id) = self.selected_physical_deck.clone()
+            && !self.refresh_physical_profile_from_daemon(&selected_id)
+            && !self.physical_profiles.contains_key(&selected_id)
+            && let Some(deck) = self.selected_physical_deck_info().cloned()
+        {
+            self.physical_profiles
+                .insert(selected_id.clone(), empty_deck_profile(deck.kind, &deck.name));
+            self.physical_pages.entry(selected_id).or_insert(0);
+        }
         self.deck_brightness = self
             .selected_physical_deck_info()
             .map(|deck| deck.brightness)
@@ -1001,6 +1135,37 @@ impl DeckPadApp {
         self.selected_physical_deck.is_none()
     }
 
+    /// Profile for a deck: `None` / `VIRTUAL_DECK_ID` targets the virtual deck, otherwise a physical ID.
+    pub fn profile_for_deck(&self, deck_id: Option<&str>) -> Option<&DeckProfile> {
+        match deck_id {
+            Some(id) if id != VIRTUAL_DECK_ID => self.physical_profiles.get(id),
+            _ => self.deck.profile(VIRTUAL_DECK_ID),
+        }
+    }
+
+    /// Profile of whichever deck is currently selected in the Stream Deck tab.
+    pub fn selected_deck_profile(&self) -> Option<&DeckProfile> {
+        self.profile_for_deck(self.selected_physical_deck.as_deref())
+    }
+
+    /// Grid `(rows, cols)` for a deck ID (`None` / `VIRTUAL_DECK_ID` is the virtual deck).
+    pub fn deck_grid_size_for(&self, deck_id: Option<&str>) -> (u8, u8) {
+        match deck_id {
+            Some(id) if id != VIRTUAL_DECK_ID => self
+                .physical_decks
+                .iter()
+                .find(|deck| deck.id == id)
+                .map(|deck| (deck.rows, deck.cols))
+                .or_else(|| {
+                    self.physical_profiles
+                        .get(id)
+                        .map(|profile| profile.device_kind.grid_size())
+                })
+                .unwrap_or((0, 0)),
+            _ => self.deck_model.grid_size(),
+        }
+    }
+
     pub fn physical_key_binding(&self, key_index: usize) -> Option<&PhysicalKeyBinding> {
         let deck_id = self.selected_physical_deck.as_deref()?;
         self.physical_keys.get(deck_id)?.get(&key_index)
@@ -1020,7 +1185,9 @@ impl DeckPadApp {
                 "Engine not running — start the DeckPad engine to press hardware keys.".into();
             return;
         }
-        if !self.ipc.trigger_deck_key(&deck.id, key_index) {
+        if self.ipc.trigger_deck_key(&deck.id, key_index) {
+            self.refresh_physical_page_from_daemon(&deck.id);
+        } else {
             self.notice = format!(
                 "Deck key trigger failed: {}",
                 self.ipc.last_error().unwrap_or("daemon error")
@@ -1087,6 +1254,7 @@ impl DeckPadApp {
         if self.ipc.reset_physical_deck(&deck.id) {
             self.physical_keys.remove(&deck.id);
             self.inspector_synced = None;
+            self.refresh_physical_profile_from_daemon(&deck.id);
             self.notice = format!("Reset {}", deck.name);
             true
         } else {
@@ -1098,7 +1266,7 @@ impl DeckPadApp {
         }
     }
 
-    /// Save the Key Inspector draft via `BindAndUploadDeckKey` and render the key on the deck.
+    /// Save the Key Inspector draft to the physical deck via `BindDeckKey` (uploads immediately).
     pub fn save_and_upload_selected_key(&mut self) -> bool {
         let Some(deck) = self.selected_physical_deck_info().cloned() else {
             self.notice = "Select a physical Stream Deck to upload keys.".into();
@@ -1118,83 +1286,107 @@ impl DeckPadApp {
             self.notice = "Key index is out of range for hardware upload.".into();
             return false;
         };
-        let sound = self.inspector_sound.and_then(|idx| self.list.sounds.get(idx));
-        let label = {
-            let trimmed = self.inspector_label.trim();
-            if !trimmed.is_empty() {
-                trimmed.to_string()
-            } else if let Some(sound) = sound {
-                truncate_label(&sound.title, 14)
-            } else {
-                format!("Key {}", key_index + 1)
-            }
-        };
-        let color_hex = normalize_hex(&self.inspector_color)
-            .or_else(|| sound.and_then(|sound| sound.color.map(hex_string)))
-            .unwrap_or_else(|| {
-                default_sound_color_hex(self.inspector_sound.unwrap_or(key_index)).to_string()
-            });
-        let sound_index = self.inspector_sound.map(|idx| idx as u32 + 1);
         if !self.ipc.is_connected() {
             self.notice =
                 "Engine not running — start the DeckPad engine to upload keys to hardware.".into();
             return false;
         }
-        let color_with_hash = format!("#{color_hex}");
-        let ok = self.ipc.bind_and_upload_deck_key(
-            &deck.id,
-            key_u8,
-            &label,
-            &color_with_hash,
-            sound_index,
-        );
-        if ok {
-            self.physical_keys
-                .entry(deck.id.clone())
-                .or_default()
-                .insert(
-                    key_index,
-                    PhysicalKeyBinding {
-                        label: label.clone(),
-                        color_hex: color_hex.clone(),
-                        sound_index: self.inspector_sound,
-                    },
-                );
-            self.notice = format!("Uploaded key {} to {}", key_index + 1, deck.name);
-            true
-        } else {
+        let page_index = self.current_page_index();
+        let mut key = match self.key_at(Some(&deck.id), page_index, key_index) {
+            Some(key) => key,
+            None => {
+                let mut visual = KeyVisual::default();
+                let sound = self.inspector_sound.and_then(|idx| self.list.sounds.get(idx));
+                let trimmed = self.inspector_label.trim();
+                visual.label = if !trimmed.is_empty() {
+                    trimmed.to_string()
+                } else if let Some(sound) = sound {
+                    truncate_label(&sound.title, 14)
+                } else {
+                    format!("Key {}", key_index + 1)
+                };
+                visual.background_hex = normalize_hex(&self.inspector_color)
+                    .or_else(|| sound.and_then(|sound| sound.color.map(hex_string)))
+                    .or_else(|| {
+                        Some(
+                            default_sound_color_hex(self.inspector_sound.unwrap_or(key_index))
+                                .to_string(),
+                        )
+                    });
+                let action = self
+                    .inspector_sound
+                    .and_then(|sound_index| {
+                        self.sound_ids.get(sound_index).map(|&sound_id| {
+                            DeckAction::PlaySound {
+                                sound_id,
+                                routing: None,
+                            }
+                        })
+                    })
+                    .unwrap_or(DeckAction::StopAll);
+                DeckKey { visual, action }
+            }
+        };
+        if let Some(sound_index) = self.inspector_sound
+            && let Some(&sound_id) = self.sound_ids.get(sound_index)
+        {
+            key.action = DeckAction::PlaySound {
+                sound_id,
+                routing: None,
+            };
+            key.visual.label = truncate_label(
+                self.list
+                    .sounds
+                    .get(sound_index)
+                    .map(|sound| sound.title.as_str())
+                    .unwrap_or(key.visual.label.as_str()),
+                14,
+            );
+            key.visual.background_hex = normalize_hex(&self.inspector_color)
+                .or_else(|| {
+                    self.list
+                        .sounds
+                        .get(sound_index)
+                        .and_then(|sound| sound.color.map(hex_string))
+                })
+                .or_else(|| Some(default_sound_color_hex(sound_index).to_string()));
+        }
+        if let Some(label) = {
+            let trimmed = self.inspector_label.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        } {
+            key.visual.label = label;
+        }
+        if let Some(hex) = normalize_hex(&self.inspector_color) {
+            key.visual.background_hex = Some(hex);
+        }
+        if !self.ipc.bind_deck_key(&deck.id, page_index, key_u8, &key) {
             self.notice = format!(
                 "Could not upload key: {}",
                 self.ipc.last_error().unwrap_or("daemon error")
             );
-            false
+            return false;
         }
+        self.store_physical_key(&deck.id, page_index, key_index, key);
+        self.inspector_synced = None;
+        self.notice = format!(
+            "Uploaded key {} to {} (page {})",
+            key_index + 1,
+            deck.name,
+            page_index + 1
+        );
+        true
     }
 
     fn inspector_scope(&self) -> String {
         match &self.selected_physical_deck {
-            Some(deck_id) => format!("physical:{deck_id}"),
+            Some(deck_id) => format!("physical:{deck_id}:{}", self.current_page_index()),
             None => format!("virtual:{}", self.current_page_index()),
         }
     }
 
     fn sync_inspector_drafts(&mut self, key_index: usize) {
-        if let Some(deck_id) = self.selected_physical_deck.clone() {
-            let binding = self
-                .physical_keys
-                .get(&deck_id)
-                .and_then(|keys| keys.get(&key_index))
-                .cloned();
-            if let Some(binding) = binding {
-                self.inspector_label = binding.label;
-                self.inspector_color = binding.color_hex;
-                self.inspector_sound = binding.sound_index;
-            } else {
-                self.inspector_label.clear();
-                self.inspector_color.clear();
-                self.inspector_sound = None;
-            }
-        } else if let Some(key) = self.selected_key_for_page(key_index) {
+        if let Some(key) = self.selected_key_for_page(key_index) {
             self.inspector_label = key.visual.label.clone();
             self.inspector_color = key.visual.background_hex.clone().unwrap_or_default();
             self.inspector_sound = match &key.action {
@@ -1677,6 +1869,11 @@ impl DeckPadApp {
             return false;
         };
         self.apply_daemon_status(&status);
+        if !self.physical_decks.is_empty()
+            && let Some((decks, _)) = self.ipc.list_physical_decks()
+        {
+            self.apply_physical_active_pages(&decks);
+        }
         true
     }
 
@@ -1783,22 +1980,31 @@ impl DeckPadApp {
         )
     }
 
-    // ---- Virtual Stream Deck -------------------------------------------------------------
+    // ---- Stream Deck profiles (physical + virtual unified) --------------------------------
 
     pub fn current_page_index(&self) -> usize {
-        self.deck.active_page(VIRTUAL_DECK_ID).unwrap_or(0)
+        match self.selected_physical_deck.as_deref() {
+            Some(deck_id) => {
+                let page = self.physical_pages.get(deck_id).copied().unwrap_or(0);
+                let page_count = self
+                    .physical_profiles
+                    .get(deck_id)
+                    .map(|profile| profile.pages.len())
+                    .unwrap_or(0);
+                if page < page_count { page } else { 0 }
+            }
+            None => self.deck.active_page(VIRTUAL_DECK_ID).unwrap_or(0),
+        }
     }
 
     pub fn page_count(&self) -> usize {
-        self.deck
-            .profile(VIRTUAL_DECK_ID)
+        self.selected_deck_profile()
             .map(|profile| profile.pages.len())
             .unwrap_or(0)
     }
 
     pub fn page_names(&self) -> Vec<String> {
-        self.deck
-            .profile(VIRTUAL_DECK_ID)
+        self.selected_deck_profile()
             .map(|profile| profile.pages.iter().map(|page| page.name.clone()).collect())
             .unwrap_or_default()
     }
@@ -1807,8 +2013,54 @@ impl DeckPadApp {
         self.selected_key
     }
 
+    fn key_at(&self, deck_id: Option<&str>, page_index: usize, key_index: usize) -> Option<DeckKey> {
+        self.profile_for_deck(deck_id)?
+            .pages
+            .get(page_index)?
+            .keys
+            .get(&key_index)
+            .cloned()
+    }
+
     fn selected_key_for_page(&self, key_index: usize) -> Option<DeckKey> {
-        self.deck.resolve_key(VIRTUAL_DECK_ID, key_index).cloned()
+        self.key_at(
+            self.selected_physical_deck.as_deref(),
+            self.current_page_index(),
+            key_index,
+        )
+    }
+
+    /// Resolve a folder UUID to its page index in the selected deck's profile.
+    pub fn page_index_for_folder(&self, folder_id: Uuid) -> Option<usize> {
+        self.selected_deck_profile()?
+            .pages
+            .iter()
+            .position(|page| page.id == folder_id)
+    }
+
+    /// Labels of keys on a deck page (`None` for unbound slots), used by the bind modal.
+    pub fn key_labels_for_page(
+        &self,
+        deck_id: Option<&str>,
+        page_index: usize,
+    ) -> Vec<Option<String>> {
+        let (rows, cols) = self.deck_grid_size_for(deck_id);
+        let key_count = usize::from(rows) * usize::from(cols);
+        let page = self
+            .profile_for_deck(deck_id)
+            .and_then(|profile| profile.pages.get(page_index));
+        (0..key_count)
+            .map(|index| {
+                page.and_then(|page| page.keys.get(&index)).map(|key| {
+                    let label = key.visual.label.trim();
+                    if label.is_empty() {
+                        action_summary(&key.action)
+                    } else {
+                        label.to_string()
+                    }
+                })
+            })
+            .collect()
     }
 
     pub fn selected_key_binding(&self) -> Option<(usize, DeckKey)> {
@@ -1874,16 +2126,48 @@ impl DeckPadApp {
     }
 
     pub fn select_deck_page(&mut self, page_index: usize) -> bool {
-        match self.deck.switch_page(VIRTUAL_DECK_ID, page_index) {
-            Ok(()) => {
-                self.selected_key = None;
-                self.inspector_synced = None;
-                self.last_pressed = None;
-                true
+        if let Some(deck_id) = self.selected_physical_deck.clone() {
+            let page_count = self
+                .physical_profiles
+                .get(&deck_id)
+                .map(|profile| profile.pages.len())
+                .unwrap_or(0);
+            if page_index >= page_count {
+                self.notice = format!("Page {} does not exist on this deck.", page_index + 1);
+                return false;
             }
-            Err(err) => {
-                self.notice = err.to_string();
-                false
+            if self.ipc.is_connected() && !self.ipc.set_deck_page(&deck_id, page_index) {
+                self.notice = format!(
+                    "Could not switch deck page: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+                return false;
+            }
+            self.physical_pages.insert(deck_id, page_index);
+            self.selected_key = None;
+            self.inspector_synced = None;
+            self.last_pressed = None;
+            self.notice = if self.ipc.is_connected() {
+                format!("Switched to page {}", page_index + 1)
+            } else {
+                format!(
+                    "Switched to page {} (engine not running; hardware not updated).",
+                    page_index + 1
+                )
+            };
+            true
+        } else {
+            match self.deck.switch_page(VIRTUAL_DECK_ID, page_index) {
+                Ok(()) => {
+                    self.selected_key = None;
+                    self.inspector_synced = None;
+                    self.last_pressed = None;
+                    true
+                }
+                Err(err) => {
+                    self.notice = err.to_string();
+                    false
+                }
             }
         }
     }
@@ -1925,12 +2209,40 @@ impl DeckPadApp {
         }
     }
 
-    /// Import an Elgato `.sdProfile` folder from disk into DeckPad's deck grid.
+    /// Import an Elgato `.sdProfile` folder from disk into the selected deck (physical or virtual).
     pub fn import_elgato_profile_from_path(&mut self, path: &Path) -> Result<usize, String> {
         let profile = import_sd_profile(path).map_err(|err| err.to_string())?;
         let key_count: usize = profile.pages.iter().map(|p| p.keys.len()).sum();
         let page_count = profile.pages.len();
         let profile_name = profile.name.clone();
+        if let Some(deck) = self.selected_physical_deck_info().cloned() {
+            let deck_id = deck.id.clone();
+            self.physical_profiles.insert(deck_id.clone(), profile.clone());
+            self.physical_pages.insert(deck_id.clone(), 0);
+            self.selected_key = None;
+            self.inspector_synced = None;
+            self.last_pressed = None;
+            let synced = self.ipc.is_connected()
+                && self.ipc.sync_deck_profile(&deck_id, &profile);
+            self.notice = if synced {
+                format!(
+                    "Imported Elgato profile '{profile_name}' ({page_count} page(s), {key_count} key(s)) to {}",
+                    deck.name
+                )
+            } else if self.ipc.is_connected() {
+                format!(
+                    "Imported Elgato profile '{profile_name}' locally, but pushing it to {} failed: {}",
+                    deck.name,
+                    self.ipc.last_error().unwrap_or("daemon error")
+                )
+            } else {
+                format!(
+                    "Imported Elgato profile '{profile_name}' ({page_count} page(s), {key_count} key(s)) to {} (engine not running; not uploaded)",
+                    deck.name
+                )
+            };
+            return Ok(key_count);
+        }
         self.deck_model = match profile.device_kind {
             DeckDeviceKind::ElgatoMini => DeckModel::Mini,
             DeckDeviceKind::ElgatoXl => DeckModel::Xl,
@@ -1950,7 +2262,6 @@ impl DeckPadApp {
             profile,
         );
         self.deck = deck;
-        self.selected_physical_deck = None;
         self.selected_key = None;
         self.inspector_synced = None;
         self.notice = format!(
@@ -1978,9 +2289,9 @@ impl DeckPadApp {
         }
     }
 
-    /// Open a save dialog to export the current DeckPad profile as an Elgato `.streamDeckProfile`.
+    /// Open a save dialog to export the selected deck's profile as an Elgato `.streamDeckProfile`.
     pub fn export_elgato_profile_dialog(&mut self) {
-        let Some(profile) = self.deck.profile(VIRTUAL_DECK_ID).cloned() else {
+        let Some(profile) = self.selected_deck_profile().cloned() else {
             self.notice = "No active deck profile to export.".into();
             return;
         };
@@ -2110,17 +2421,19 @@ impl DeckPadApp {
         }
     }
 
-    /// Bind a library sound to `key_index` on the active virtual deck page.
+    /// Bind a library sound to `key_index` on the selected deck's active page.
     pub fn bind_sound_to_key(&mut self, key_index: usize, sound_index: Option<usize>) -> bool {
         let Some(sound_index) = sound_index else {
             return false;
         };
-        let (Some(sound), Some(&sound_id)) = (
-            self.list.sounds.get(sound_index),
-            self.sound_ids.get(sound_index),
-        ) else {
+        let Some(&sound_id) = self.sound_ids.get(sound_index) else {
             return false;
         };
+        let Some(sound) = self.list.sounds.get(sound_index) else {
+            return false;
+        };
+        let sound_title = sound.title.clone();
+        let sound_color = sound.color;
         let mut key = self
             .selected_key_for_page(key_index)
             .unwrap_or_else(|| DeckKey {
@@ -2132,7 +2445,7 @@ impl DeckPadApp {
             routing: None,
         };
         if key.visual.label.trim().is_empty() {
-            key.visual.label = truncate_label(&sound.title, 14);
+            key.visual.label = truncate_label(&sound_title, 14);
         }
         if key
             .visual
@@ -2141,28 +2454,31 @@ impl DeckPadApp {
             .is_none_or(|hex| hex.trim().is_empty())
         {
             key.visual.background_hex = Some(
-                sound
-                    .color
+                sound_color
                     .map(hex_string)
                     .unwrap_or_else(|| default_sound_color_hex(sound_index).to_string()),
             );
         }
-        let page = self.current_page_index();
-        match self
-            .deck
-            .set_key_binding(VIRTUAL_DECK_ID, page, key_index, key)
-        {
-            Ok(()) => {
-                self.selected_key = Some(key_index);
-                self.inspector_synced = None;
-                self.notice = format!("Bound '{}' to key {}", sound.title, key_index + 1);
-                true
-            }
-            Err(err) => {
-                self.notice = err.to_string();
-                false
-            }
+        if !self.replace_key(key_index, key) {
+            return false;
         }
+        self.selected_key = Some(key_index);
+        self.inspector_synced = None;
+        let physical_offline =
+            !self.is_virtual_deck_selected() && !self.ipc.is_connected();
+        let target = match self.selected_physical_deck_info() {
+            Some(deck) => format!("{} key {}", deck.name, key_index + 1),
+            None => format!("key {}", key_index + 1),
+        };
+        self.notice = if physical_offline {
+            format!(
+                "Bound '{}' locally to {} (engine not running; not uploaded)",
+                sound_title, target
+            )
+        } else {
+            format!("Bound '{}' to {}", sound_title, target)
+        };
+        true
     }
 
     pub fn bind_selected_sound_to_key(&mut self, key_index: usize) -> bool {
@@ -2173,16 +2489,303 @@ impl DeckPadApp {
         self.bind_sound_to_key(key_index, Some(sound_index))
     }
 
+    /// Bind `DeckAction::PlaySound { sound_id }` to an exact `(deck, page, key)` target.
+    ///
+    /// `deck_id` of `None` or `Some(VIRTUAL_DECK_ID)` targets the virtual deck; any other
+    /// ID targets a physical deck and uploads immediately via `BindDeckKey` when connected.
+    pub fn bind_sound_to_deck_key(
+        &mut self,
+        deck_id: Option<&str>,
+        page_index: usize,
+        key_index: usize,
+        sound_index: usize,
+        label: Option<&str>,
+    ) -> bool {
+        let (Some(sound), Some(&sound_id)) = (
+            self.list.sounds.get(sound_index),
+            self.sound_ids.get(sound_index),
+        ) else {
+            self.notice = "Select a sound first".into();
+            return false;
+        };
+        let sound_title = sound.title.clone();
+        let sound_color = sound.color;
+        let is_virtual = matches!(deck_id, None | Some(VIRTUAL_DECK_ID));
+        let (rows, cols) = self.deck_grid_size_for(deck_id);
+        let key_count = usize::from(rows) * usize::from(cols);
+        if key_count == 0 || key_index >= key_count {
+            self.notice = format!("Key {} is outside the selected deck grid.", key_index + 1);
+            return false;
+        }
+        let existing = self.key_at(deck_id, page_index, key_index);
+        let mut key = existing.unwrap_or_else(|| DeckKey {
+            visual: KeyVisual::default(),
+            action: DeckAction::StopAll,
+        });
+        key.action = DeckAction::PlaySound {
+            sound_id,
+            routing: None,
+        };
+        let label_text = label
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let current = key.visual.label.trim();
+                (!current.is_empty()).then(|| current.to_string())
+            })
+            .unwrap_or_else(|| truncate_label(&sound_title, 14));
+        key.visual.label = label_text;
+        if key
+            .visual
+            .background_hex
+            .as_deref()
+            .is_none_or(|hex| hex.trim().is_empty())
+        {
+            key.visual.background_hex = Some(
+                sound_color
+                    .map(hex_string)
+                    .unwrap_or_else(|| default_sound_color_hex(sound_index).to_string()),
+            );
+        }
+        if is_virtual {
+            let page_ok = self
+                .deck
+                .profile(VIRTUAL_DECK_ID)
+                .is_some_and(|profile| page_index < profile.pages.len());
+            if !page_ok {
+                self.notice = format!("Page {} does not exist on the virtual deck.", page_index + 1);
+                return false;
+            }
+            return match self
+                .deck
+                .set_key_binding(VIRTUAL_DECK_ID, page_index, key_index, key)
+            {
+                Ok(()) => {
+                    self.inspector_synced = None;
+                    let page_name = self
+                        .deck
+                        .profile(VIRTUAL_DECK_ID)
+                        .and_then(|profile| profile.pages.get(page_index))
+                        .map(|page| page.name.clone())
+                        .unwrap_or_default();
+                    self.notice = format!(
+                        "Bound '{}' to Virtual deck · {} key {}",
+                        sound_title,
+                        page_name,
+                        key_index + 1
+                    );
+                    true
+                }
+                Err(err) => {
+                    self.notice = err.to_string();
+                    false
+                }
+            };
+        }
+        let physical_id = deck_id.unwrap_or_default();
+        let deck_name = self
+            .physical_decks
+            .iter()
+            .find(|deck| deck.id == physical_id)
+            .map(|deck| deck.name.clone())
+            .unwrap_or_else(|| physical_id.to_string());
+        let (page_name, previous) = {
+            let Some(profile) = self.physical_profiles.get_mut(physical_id) else {
+                self.notice = "Selected physical deck has no loaded profile.".into();
+                return false;
+            };
+            let Some(page) = profile.pages.get_mut(page_index) else {
+                self.notice = format!("Page {} does not exist on {deck_name}.", page_index + 1);
+                return false;
+            };
+            let page_name = page.name.clone();
+            let previous = page.keys.insert(key_index, key.clone());
+            (page_name, previous)
+        };
+        if self.ipc.is_connected() {
+            let uploaded = u8::try_from(key_index)
+                .ok()
+                .is_some_and(|key_u8| self.ipc.bind_deck_key(physical_id, page_index, key_u8, &key));
+            if !uploaded {
+                if let Some(profile) = self.physical_profiles.get_mut(physical_id) {
+                    match previous {
+                        Some(previous) => {
+                            profile.pages[page_index].keys.insert(key_index, previous);
+                        }
+                        None => {
+                            profile.pages[page_index].keys.remove(&key_index);
+                        }
+                    }
+                }
+                self.notice = format!(
+                    "Could not bind key: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+                return false;
+            }
+        }
+        self.inspector_synced = None;
+        self.notice = if self.ipc.is_connected() {
+            format!(
+                "Bound '{}' to {} · {} key {}",
+                sound_title,
+                deck_name,
+                page_name,
+                key_index + 1
+            )
+        } else {
+            format!(
+                "Bound '{}' locally to {} · {} key {} (engine not running; not uploaded)",
+                sound_title,
+                deck_name,
+                page_name,
+                key_index + 1
+            )
+        };
+        true
+    }
+
+    /// Open the modal that binds a soundboard sound to a Stream Deck key.
+    pub fn open_bind_sound_modal(&mut self, sound_index: usize) {
+        let Some(sound_title) = self
+            .list
+            .sounds
+            .get(sound_index)
+            .map(|sound| sound.title.clone())
+        else {
+            return;
+        };
+        if self.ipc.is_connected() && !self.physical_decks_loaded {
+            self.load_physical_decks();
+        }
+        let deck_id = self.physical_decks.first().map(|deck| deck.id.clone());
+        if let Some(id) = deck_id.as_deref()
+            && !self.physical_profiles.contains_key(id)
+            && let Some(deck) = self.physical_decks.first().cloned()
+        {
+            self.physical_profiles
+                .insert(id.to_string(), empty_deck_profile(deck.kind, &deck.name));
+            self.physical_pages.entry(id.to_string()).or_insert(0);
+        }
+        self.bind_sound_modal = Some(BindSoundModalState {
+            sound_index,
+            deck_id,
+            page_index: 0,
+            key_index: None,
+            label: sound_title,
+        });
+    }
+
+    /// Confirm the open bind modal, binding the sound to the chosen deck/page/key.
+    pub fn confirm_bind_sound_modal(&mut self) -> bool {
+        let Some(state) = self.bind_sound_modal.clone() else {
+            return false;
+        };
+        let Some(key_index) = state.key_index else {
+            self.notice = "Choose a key slot first.".into();
+            return false;
+        };
+        let ok = self.bind_sound_to_deck_key(
+            state.deck_id.as_deref(),
+            state.page_index,
+            key_index,
+            state.sound_index,
+            Some(&state.label),
+        );
+        if ok {
+            self.bind_sound_modal = None;
+        }
+        ok
+    }
+
+    fn store_physical_key(
+        &mut self,
+        deck_id: &str,
+        page_index: usize,
+        key_index: usize,
+        key: DeckKey,
+    ) {
+        if let Some(profile) = self.physical_profiles.get_mut(deck_id)
+            && let Some(page) = profile.pages.get_mut(page_index)
+        {
+            page.keys.insert(key_index, key);
+        }
+    }
+
     fn replace_key(&mut self, key_index: usize, key: DeckKey) -> bool {
         let page = self.current_page_index();
-        match self
-            .deck
-            .set_key_binding(VIRTUAL_DECK_ID, page, key_index, key)
-        {
-            Ok(()) => true,
-            Err(err) => {
-                self.notice = err.to_string();
-                false
+        if let Some(deck_id) = self.selected_physical_deck.clone() {
+            let key_count = self.selected_deck_key_count();
+            if key_index >= key_count {
+                self.notice = format!("Key {} is outside the selected deck grid.", key_index + 1);
+                return false;
+            }
+            let Some(previous) = self.key_at(Some(&deck_id), page, key_index) else {
+                if self.selected_deck_profile().is_none()
+                    || self
+                        .physical_profiles
+                        .get(&deck_id)
+                        .is_none_or(|profile| page >= profile.pages.len())
+                {
+                    self.notice = "Page does not exist on the selected deck.".into();
+                    return false;
+                }
+                self.store_physical_key(&deck_id, page, key_index, key.clone());
+                if self.ipc.is_connected() {
+                    let uploaded = u8::try_from(key_index).ok().is_some_and(|key_u8| {
+                        self.ipc.bind_deck_key(&deck_id, page, key_u8, &key)
+                    });
+                    if !uploaded {
+                        if let Some(profile) = self.physical_profiles.get_mut(&deck_id)
+                            && let Some(page_ref) = profile.pages.get_mut(page)
+                        {
+                            page_ref.keys.remove(&key_index);
+                        }
+                        self.notice = format!(
+                            "Could not upload key: {}",
+                            self.ipc.last_error().unwrap_or("daemon error")
+                        );
+                        return false;
+                    }
+                } else {
+                    self.notice = format!(
+                        "Key {} saved locally; start the engine to upload to hardware.",
+                        key_index + 1
+                    );
+                }
+                return true;
+            };
+            self.store_physical_key(&deck_id, page, key_index, key.clone());
+            if self.ipc.is_connected() {
+                let uploaded = u8::try_from(key_index).ok().is_some_and(|key_u8| {
+                    self.ipc.bind_deck_key(&deck_id, page, key_u8, &key)
+                });
+                if !uploaded {
+                    self.store_physical_key(&deck_id, page, key_index, previous);
+                    self.notice = format!(
+                        "Could not upload key: {}",
+                        self.ipc.last_error().unwrap_or("daemon error")
+                    );
+                    return false;
+                }
+            } else {
+                self.notice = format!(
+                    "Key {} saved locally; start the engine to upload to hardware.",
+                    key_index + 1
+                );
+            }
+            true
+        } else {
+            match self
+                .deck
+                .set_key_binding(VIRTUAL_DECK_ID, page, key_index, key)
+            {
+                Ok(()) => true,
+                Err(err) => {
+                    self.notice = err.to_string();
+                    false
+                }
             }
         }
     }
@@ -2204,9 +2807,10 @@ impl DeckPadApp {
     }
 
     pub fn set_key_action(&mut self, key_index: usize, action: DeckAction) -> bool {
-        let Some(mut key) = self.selected_key_for_page(key_index) else {
-            return false;
-        };
+        let mut key = self.selected_key_for_page(key_index).unwrap_or_else(|| DeckKey {
+            visual: KeyVisual::default(),
+            action: action.clone(),
+        });
         key.action = action;
         if key.visual.label.trim().is_empty() {
             key.visual.label = action_summary(&key.action);
@@ -2220,17 +2824,49 @@ impl DeckPadApp {
 
     pub fn clear_key(&mut self, key_index: usize) -> bool {
         let page = self.current_page_index();
-        match self
-            .deck
-            .clear_key_binding(VIRTUAL_DECK_ID, page, key_index)
-        {
-            Ok(()) => {
-                self.inspector_synced = None;
-                true
+        if let Some(deck_id) = self.selected_physical_deck.clone() {
+            let Ok(key_u8) = u8::try_from(key_index) else {
+                self.notice = "Key index is out of range for hardware upload.".into();
+                return false;
+            };
+            let removed = {
+                let Some(profile) = self.physical_profiles.get_mut(&deck_id) else {
+                    self.notice = "Selected physical deck has no loaded profile.".into();
+                    return false;
+                };
+                let Some(page_ref) = profile.pages.get_mut(page) else {
+                    self.notice = format!("Page {} does not exist on this deck.", page + 1);
+                    return false;
+                };
+                page_ref.keys.remove(&key_index)
+            };
+            if self.ipc.is_connected()
+                && let Err(err) = self.ipc.clear_deck_key(&deck_id, page, key_u8)
+            {
+                if let Some(removed) = removed
+                    && let Some(profile) = self.physical_profiles.get_mut(&deck_id)
+                    && let Some(page_ref) = profile.pages.get_mut(page)
+                {
+                    page_ref.keys.insert(key_index, removed);
+                }
+                self.notice = format!("Could not clear key: {err}");
+                return false;
             }
-            Err(err) => {
-                self.notice = err.to_string();
-                false
+            self.inspector_synced = None;
+            true
+        } else {
+            match self
+                .deck
+                .clear_key_binding(VIRTUAL_DECK_ID, page, key_index)
+            {
+                Ok(()) => {
+                    self.inspector_synced = None;
+                    true
+                }
+                Err(err) => {
+                    self.notice = err.to_string();
+                    false
+                }
             }
         }
     }
@@ -2271,6 +2907,34 @@ impl DeckPadApp {
                 }
             })
             .unwrap_or(0.0)
+    }
+
+    /// Lazily load and cache a PNG key icon for rendering in the deck grid.
+    pub(super) fn key_icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(cached) = self.icon_textures.get(path) {
+            return cached.clone();
+        }
+        let loaded = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok())
+            .filter(|data| data.width > 0 && data.height > 0)
+            .map(|data| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [data.width as usize, data.height as usize],
+                    &data.rgba,
+                );
+                ctx.load_texture(
+                    format!("deck-key-icon:{}", path.display()),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        self.icon_textures.insert(path.to_path_buf(), loaded.clone());
+        loaded
     }
 
     // ---- Waveform editor helpers ---------------------------------------------------------
@@ -2533,6 +3197,19 @@ fn default_profile(kind: DeckDeviceKind, sounds: &[Sound], sound_ids: &[SoundId]
                 keys: sound_keys,
             },
         ],
+    }
+}
+
+fn empty_deck_profile(kind: DeckDeviceKind, name: &str) -> DeckProfile {
+    DeckProfile {
+        id: Uuid::new_v4(),
+        name: name.to_string(),
+        device_kind: kind,
+        pages: vec![DeckPage {
+            id: Uuid::new_v4(),
+            name: "Main".into(),
+            keys: BTreeMap::new(),
+        }],
     }
 }
 
@@ -3467,6 +4144,7 @@ mod tests {
             rows: 4,
             cols: 8,
             brightness: 65,
+            active_page: 0,
         }
     }
 
@@ -3505,6 +4183,164 @@ mod tests {
         assert!(app.elgato_conflict_message().is_none());
         assert!(app.is_virtual_deck_selected(), "missing deck falls back to virtual");
         assert_eq!(app.selected_deck_grid(), (3, 5));
+    }
+
+    #[test]
+    fn apply_physical_decks_syncs_active_page_and_clears_stale_selection() {
+        let mut app = loaded_app();
+        app.apply_physical_decks(vec![sample_xl_deck()], false);
+        app.select_physical_deck(Some("deck-xl"));
+        app.physical_profiles
+            .get_mut("deck-xl")
+            .unwrap()
+            .pages
+            .push(DeckPage {
+                id: Uuid::new_v4(),
+                name: "Folder A".into(),
+                keys: BTreeMap::new(),
+            });
+        assert_eq!(app.current_page_index(), 0);
+        app.selected_key = Some(3);
+        app.inspector_synced = Some(("physical:deck-xl:0".into(), 3));
+
+        let mut shifted = sample_xl_deck();
+        shifted.active_page = 1;
+        app.apply_physical_decks(vec![shifted], false);
+
+        assert_eq!(app.physical_pages.get("deck-xl"), Some(&1));
+        assert_eq!(app.current_page_index(), 1);
+        assert_eq!(app.selected_key, None);
+        assert_eq!(app.inspector_synced, None);
+    }
+
+    #[test]
+    fn poll_daemon_status_syncs_hardware_page_and_preserves_unsaved_drafts() {
+        let status = || DaemonStatus {
+            backend_name: "test".into(),
+            active_sounds: 0,
+            is_paused: false,
+            mic_muted: false,
+            master_volume_db: 0.0,
+            connected_decks: vec!["deck-xl".into()],
+            audio_stream_active: false,
+            audio_error: None,
+        };
+        let decks_response = |active_page: usize| {
+            let mut deck = sample_xl_deck();
+            deck.active_page = active_page;
+            DaemonResponse::PhysicalDecks {
+                decks: vec![deck],
+                elgato_software_running: false,
+            }
+        };
+        let mut app = loaded_app();
+        app.ipc = IpcClient::connected_mock(vec![
+            DaemonResponse::DeckProfile {
+                profile: None,
+                active_page: 0,
+            },
+            DaemonResponse::Status(status()),
+            decks_response(0),
+            DaemonResponse::Status(status()),
+            decks_response(1),
+        ]);
+        app.apply_physical_decks(vec![sample_xl_deck()], false);
+        app.selected_physical_deck = Some("deck-xl".into());
+        let profile = app.physical_profiles.get_mut("deck-xl").unwrap();
+        profile.pages.push(DeckPage {
+            id: Uuid::new_v4(),
+            name: "Folder A".into(),
+            keys: BTreeMap::new(),
+        });
+        profile.pages[0].keys.insert(
+            2,
+            deck_key("Local Draft", "336699", DeckAction::ToggleMicMute),
+        );
+        app.selected_key = Some(2);
+        app.inspector_label = "unsaved draft".into();
+        app.inspector_synced = Some((app.inspector_scope(), 2));
+
+        let now = Instant::now();
+        assert!(app.poll_daemon_status(now));
+        assert_eq!(app.current_page_index(), 0);
+        assert_eq!(app.selected_key, Some(2));
+        assert_eq!(app.inspector_label, "unsaved draft");
+        assert!(app.inspector_synced.is_some());
+        assert!(app.physical_profiles["deck-xl"].pages[0].keys.contains_key(&2));
+
+        let later = now + DAEMON_STATUS_POLL_INTERVAL + Duration::from_millis(1);
+        assert!(app.poll_daemon_status(later));
+        assert_eq!(app.physical_pages.get("deck-xl"), Some(&1));
+        assert_eq!(app.current_page_index(), 1);
+        assert_eq!(app.selected_key, None);
+        assert_eq!(app.inspector_synced, None);
+        assert!(
+            app.physical_profiles["deck-xl"].pages[0].keys.contains_key(&2),
+            "page change must not reload the local profile"
+        );
+    }
+
+    #[test]
+    fn physical_deck_press_and_clear_key_keep_daemon_page() {
+        let mut app = loaded_app();
+        app.ipc = IpcClient::connected_mock(vec![
+            DaemonResponse::DeckProfile {
+                profile: None,
+                active_page: 0,
+            },
+            DaemonResponse::Ok,
+            DaemonResponse::DeckProfile {
+                profile: None,
+                active_page: 1,
+            },
+            DaemonResponse::Ok,
+        ]);
+        app.apply_physical_decks(vec![sample_xl_deck()], false);
+        app.selected_physical_deck = Some("deck-xl".into());
+        let profile = app.physical_profiles.get_mut("deck-xl").unwrap();
+        profile.pages.push(DeckPage {
+            id: Uuid::new_v4(),
+            name: "Folder A".into(),
+            keys: BTreeMap::new(),
+        });
+        profile.pages[0]
+            .keys
+            .insert(4, deck_key("Halt", "B4433F", DeckAction::StopAll));
+        profile.pages[1]
+            .keys
+            .insert(4, deck_key("Mute", "6E4FA8", DeckAction::ToggleMicMute));
+        assert_eq!(app.current_page_index(), 0);
+
+        app.press_selected_deck_key(0);
+        assert_eq!(app.current_page_index(), 1);
+        assert_eq!(app.selected_key, None);
+
+        assert!(app.clear_key(4));
+        assert_eq!(app.current_page_index(), 1);
+        assert_eq!(app.physical_pages.get("deck-xl"), Some(&1));
+        let profile = &app.physical_profiles["deck-xl"];
+        assert!(!profile.pages[1].keys.contains_key(&4));
+        assert!(profile.pages[0].keys.contains_key(&4), "page 0 key untouched");
+
+        let commands = &app.ipc.sent_commands;
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            DaemonCommand::TriggerDeckKey { deck_id, key_index: 0 } if deck_id == "deck-xl"
+        )));
+        assert_eq!(
+            commands.last(),
+            Some(&DaemonCommand::ClearDeckKey {
+                deck_id: "deck-xl".into(),
+                page_index: 1,
+                key_index: 4,
+            })
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, DaemonCommand::SyncDeckProfile { .. })),
+            "clearing a key must not resync the whole deck profile"
+        );
     }
 
     #[test]
@@ -3652,5 +4488,308 @@ mod tests {
         assert_eq!(key_color(&custom), Color32::from_rgb(0x11, 0x22, 0x33));
         assert_eq!(normalize_hex(" abcdef "), Some("ABCDEF".to_string()));
         assert_eq!(normalize_hex("#12345"), None);
+    }
+
+    #[test]
+    fn import_elgato_profile_targets_selected_physical_deck_and_preserves_pages() {
+        let mut app = loaded_app();
+        let virtual_before = app.deck.profile(VIRTUAL_DECK_ID).cloned();
+        let Some(virtual_before) = virtual_before else {
+            panic!("virtual deck profile exists");
+        };
+
+        let mut main_keys = BTreeMap::new();
+        main_keys.insert(
+            0,
+            deck_key(
+                "Folder A",
+                "3D6FB8",
+                DeckAction::SwitchPage { page_index: 1 },
+            ),
+        );
+        main_keys.insert(1, deck_key("Halt", "B4433F", DeckAction::StopAll));
+        let mut folder_keys = BTreeMap::new();
+        folder_keys.insert(
+            0,
+            deck_key(
+                "Back",
+                "465266",
+                DeckAction::SwitchPage { page_index: 0 },
+            ),
+        );
+        folder_keys.insert(1, deck_key("Mute", "6E4FA8", DeckAction::ToggleMicMute));
+        let folder_profile = DeckProfile {
+            id: Uuid::new_v4(),
+            name: "Multi Folder".into(),
+            device_kind: DeckDeviceKind::ElgatoXl,
+            pages: vec![
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Main".into(),
+                    keys: main_keys,
+                },
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Folder A".into(),
+                    keys: folder_keys,
+                },
+            ],
+        };
+        let dir = std::env::temp_dir().join(format!("deckpad-gui-import-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("multi.streamDeckProfile");
+        export_sd_profile(&folder_profile, &archive).expect("export fixture profile");
+        let expected_import = import_sd_profile(&archive).expect("parse fixture profile");
+
+        app.apply_physical_decks(vec![sample_xl_deck()], false);
+        app.select_physical_deck(Some("deck-xl"));
+        app.physical_pages.insert("deck-xl".into(), 1);
+
+        let imported_keys = app
+            .import_elgato_profile_from_path(&archive)
+            .expect("import Elgato profile");
+
+        assert_eq!(imported_keys, 4);
+        assert_eq!(
+            app.selected_physical_deck.as_deref(),
+            Some("deck-xl"),
+            "physical deck stays selected"
+        );
+        assert_eq!(app.physical_pages.get("deck-xl"), Some(&0));
+        let physical = app
+            .physical_profiles
+            .get("deck-xl")
+            .expect("physical profile stored");
+        assert_eq!(physical.name, "Multi Folder");
+        assert_eq!(physical.pages.len(), 2, "all pages/folders preserved");
+        assert_eq!(physical.device_kind, expected_import.device_kind);
+        assert_eq!(
+            physical.pages, expected_import.pages,
+            "physical deck stores every imported page and key"
+        );
+        let folder_page_name = physical.pages[1].name.clone();
+        assert_ne!(folder_page_name, "Main");
+        assert_eq!(
+            physical.pages[0].keys.get(&1).map(|key| &key.action),
+            Some(&DeckAction::StopAll)
+        );
+        assert_eq!(
+            physical.pages[1].keys.get(&1).map(|key| &key.action),
+            Some(&DeckAction::ToggleMicMute)
+        );
+        assert_eq!(
+            app.deck.profile(VIRTUAL_DECK_ID),
+            Some(&virtual_before),
+            "virtual deck is untouched when a physical deck is selected"
+        );
+        assert_eq!(app.selected_deck_profile().map(|p| p.name.as_str()), Some("Multi Folder"));
+
+        let first_page_name = physical.pages[0].name.clone();
+        assert!(app.select_deck_page(1));
+        assert_eq!(app.current_page_index(), 1);
+        assert_eq!(
+            app.page_names(),
+            vec![first_page_name, folder_page_name]
+        );
+        assert!(app.select_deck_page(0));
+        assert_eq!(app.current_page_index(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_sound_modal_binds_play_sound_at_exact_deck_page_key() {
+        let mut app = loaded_app();
+        app.apply_physical_decks(vec![sample_xl_deck()], false);
+        app.physical_profiles.get_mut("deck-xl").unwrap().pages.push(DeckPage {
+            id: Uuid::new_v4(),
+            name: "Folder A".into(),
+            keys: BTreeMap::new(),
+        });
+
+        app.open_bind_sound_modal(1);
+        let state = app.bind_sound_modal.as_mut().expect("bind modal opens");
+        assert_eq!(
+            state.deck_id.as_deref(),
+            Some("deck-xl"),
+            "defaults to the first connected physical deck"
+        );
+        assert_eq!(state.label, app.list.sounds[1].title);
+        {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.ui_root(ui));
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty(), "bind modal renders");
+        }
+        let state = app.bind_sound_modal.as_mut().expect("bind modal stays open");
+        state.page_index = 1;
+        state.key_index = Some(9);
+        state.label = "Ding on XL".into();
+        assert!(app.confirm_bind_sound_modal());
+        assert!(app.bind_sound_modal.is_none(), "modal closes after binding");
+
+        let physical_key = app
+            .physical_profiles
+            .get("deck-xl")
+            .and_then(|profile| profile.pages.get(1))
+            .and_then(|page| page.keys.get(&9))
+            .cloned()
+            .expect("physical key bound on page 1 slot 9");
+        assert_eq!(
+            physical_key.action,
+            DeckAction::PlaySound {
+                sound_id: app.sound_ids[1],
+                routing: None,
+            }
+        );
+        assert_eq!(physical_key.visual.label, "Ding on XL");
+        assert!(!app
+            .physical_profiles
+            .get("deck-xl")
+            .unwrap()
+            .pages[0]
+            .keys
+            .contains_key(&9));
+
+        app.open_bind_sound_modal(2);
+        let virtual_state = app.bind_sound_modal.as_mut().unwrap();
+        virtual_state.deck_id = None;
+        virtual_state.page_index = 1;
+        virtual_state.key_index = Some(4);
+        virtual_state.label = "Virtual Ding".into();
+        assert!(app.confirm_bind_sound_modal());
+        let virtual_key = app
+            .deck
+            .profile(VIRTUAL_DECK_ID)
+            .and_then(|profile| profile.pages.get(1))
+            .and_then(|page| page.keys.get(&4))
+            .cloned()
+            .expect("virtual key bound on page 1 slot 4");
+        assert_eq!(
+            virtual_key.action,
+            DeckAction::PlaySound {
+                sound_id: app.sound_ids[2],
+                routing: None,
+            }
+        );
+        assert_eq!(virtual_key.visual.label, "Virtual Ding");
+    }
+
+    #[test]
+    fn physical_key_inspector_edits_full_deck_profile() {
+        let mut app = loaded_app();
+        app.apply_physical_decks(vec![sample_xl_deck()], false);
+        app.select_physical_deck(Some("deck-xl"));
+        app.selected_key = Some(2);
+        assert!(app.set_key_action(
+            2,
+            DeckAction::SwitchPage { page_index: 1 }
+        ));
+        assert!(app.set_key_label(2, "Folder A"));
+        assert!(app.set_key_color(2, "#3D6FB8"));
+        let key = app.selected_key_binding().expect("physical selected key").1;
+        assert_eq!(key.visual.label, "Folder A");
+        assert_eq!(key.visual.background_hex.as_deref(), Some("3D6FB8"));
+        assert_eq!(key.action, DeckAction::SwitchPage { page_index: 1 });
+        assert!(app.page_index_for_folder(Uuid::new_v4()).is_none());
+        assert_eq!(app.page_index_for_folder(app.physical_profiles["deck-xl"].pages[0].id), Some(0));
+    }
+
+    #[test]
+    fn key_icon_texture_loads_png_and_caches_results() {
+        use eframe::icon_data::IconDataExt;
+
+        let data = egui::IconData {
+            rgba: vec![255, 64, 32, 255],
+            width: 1,
+            height: 1,
+        };
+        let png = data.to_png_bytes().expect("encode test PNG");
+        let dir = std::env::temp_dir().join(format!("deckpad-gui-icon-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let icon_path = dir.join("icon.png");
+        std::fs::write(&icon_path, png).unwrap();
+        let missing_path = dir.join("missing.png");
+
+        let ctx = egui::Context::default();
+        let mut app = DeckPadApp::new_headless();
+        assert!(app.key_icon_texture(&ctx, &icon_path).is_some());
+        assert!(matches!(app.icon_textures.get(&icon_path), Some(Some(_))));
+        assert!(app.key_icon_texture(&ctx, &icon_path).is_some());
+        assert!(app.key_icon_texture(&ctx, &missing_path).is_none());
+        assert!(matches!(app.icon_textures.get(&missing_path), Some(None)));
+
+        let mut key = app
+            .deck
+            .resolve_key(VIRTUAL_DECK_ID, 0)
+            .cloned()
+            .expect("default key 0");
+        key.visual.icon_path = Some(icon_path.clone());
+        app.deck
+            .set_key_binding(VIRTUAL_DECK_ID, 0, 0, key)
+            .expect("bind icon key");
+        app.icon_textures.clear();
+        app.active_tab = ViewTab::StreamDeck;
+        let render_ctx = egui::Context::default();
+        theme::apply(&render_ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = render_ctx.run_ui(input, |ui| app.ui_root(ui));
+        output.textures_delta.clear();
+        assert!(
+            matches!(app.icon_textures.get(&icon_path), Some(Some(_))),
+            "deck grid renders and caches imported key icons"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_update_apply_requests_viewport_close() {
+        let mut app = DeckPadApp::new_headless();
+        let (tx, rx) = mpsc::channel();
+        tx.send(UpdateTaskResult::Apply(Ok(ApplyOutcome {
+            downloaded_path: PathBuf::from("DeckPad-setup.exe"),
+            checksum_verified: true,
+            message: "Update ready".into(),
+            should_exit_app: true,
+        })))
+        .unwrap();
+        app.update_rx = Some(rx);
+        app.poll_updater(&egui::Context::default());
+        assert!(app.pending_exit_for_update);
+        assert_eq!(app.notice, "Update ready");
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.ui_root(ui));
+        let close_sent = output.viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::Close))
+        });
+        output.textures_delta.clear();
+        assert!(close_sent, "viewport Close command emitted for silent update");
     }
 }

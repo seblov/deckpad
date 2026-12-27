@@ -9,6 +9,8 @@ Cargo.lock
 /re-inputs/
 /vendor/soundpad/
 /Soundpad/
+/vendor/streamdeck/
+/StreamDeck/
 *.exe
 *.dll
 *.sys

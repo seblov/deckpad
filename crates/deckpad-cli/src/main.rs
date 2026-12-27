@@ -535,6 +535,7 @@ mod tests {
             rows: 3,
             cols: 5,
             brightness: 80,
+            active_page: 0,
         };
         let decks = DaemonResponse::PhysicalDecks {
             decks: vec![deck],

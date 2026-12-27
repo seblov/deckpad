@@ -6,6 +6,7 @@
 //! request simply returns `None` until [`IpcClient::reconnect`] succeeds.
 
 use deckpad_core::config::AppConfig;
+use deckpad_core::deck::{DeckKey, DeckProfile};
 use deckpad_core::ipc::{
     DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, PhysicalDeckInfo,
     default_ipc_endpoint, read_frame, write_frame,
@@ -100,6 +101,10 @@ pub struct IpcClient {
     endpoint: String,
     stream: Option<IpcStream>,
     last_error: Option<String>,
+    #[cfg(test)]
+    test_responses: Option<std::collections::VecDeque<DaemonResponse>>,
+    #[cfg(test)]
+    pub(crate) sent_commands: Vec<DaemonCommand>,
 }
 
 impl IpcClient {
@@ -108,6 +113,21 @@ impl IpcClient {
             endpoint: endpoint.into(),
             stream: None,
             last_error: None,
+            #[cfg(test)]
+            test_responses: None,
+            #[cfg(test)]
+            sent_commands: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connected_mock(responses: Vec<DaemonResponse>) -> Self {
+        Self {
+            endpoint: String::new(),
+            stream: None,
+            last_error: None,
+            test_responses: Some(responses.into()),
+            sent_commands: Vec::new(),
         }
     }
 
@@ -120,7 +140,17 @@ impl IpcClient {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.stream.is_some()
+        if self.stream.is_some() {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.test_responses.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -150,6 +180,15 @@ impl IpcClient {
     /// Send one command and read one response. Returns `None` when standalone or
     /// when the transport fails (in which case the client falls back to standalone).
     pub fn request(&mut self, command: &DaemonCommand) -> Option<DaemonResponse> {
+        #[cfg(test)]
+        if let Some(responses) = self.test_responses.as_mut() {
+            self.sent_commands.push(command.clone());
+            let response = responses.pop_front().unwrap_or(DaemonResponse::Ok);
+            if let DaemonResponse::Error(message) = &response {
+                self.last_error = Some(message.clone());
+            }
+            return Some(response);
+        }
         let stream = self.stream.as_mut()?;
         let result: Result<DaemonResponse, deckpad_core::ipc::IpcError> =
             write_frame(stream, command).and_then(|()| read_frame(stream));
@@ -305,6 +344,68 @@ impl IpcClient {
             deck_id: deck_id.to_string(),
         })
     }
+
+    pub fn sync_deck_profile(&mut self, deck_id: &str, profile: &DeckProfile) -> bool {
+        self.ok(DaemonCommand::SyncDeckProfile {
+            deck_id: deck_id.to_string(),
+            profile: profile.clone(),
+        })
+    }
+
+    pub fn get_deck_profile(&mut self, deck_id: &str) -> Option<(Option<DeckProfile>, usize)> {
+        match self.request(&DaemonCommand::GetDeckProfile {
+            deck_id: deck_id.to_string(),
+        }) {
+            Some(DaemonResponse::DeckProfile {
+                profile,
+                active_page,
+            }) => Some((profile, active_page)),
+            _ => None,
+        }
+    }
+
+    pub fn set_deck_page(&mut self, deck_id: &str, page_index: usize) -> bool {
+        self.ok(DaemonCommand::SetDeckPage {
+            deck_id: deck_id.to_string(),
+            page_index,
+        })
+    }
+
+    pub fn bind_deck_key(
+        &mut self,
+        deck_id: &str,
+        page_index: usize,
+        key_index: u8,
+        key: &DeckKey,
+    ) -> bool {
+        self.ok(DaemonCommand::BindDeckKey {
+            deck_id: deck_id.to_string(),
+            page_index,
+            key_index,
+            key: key.clone(),
+        })
+    }
+
+    pub fn clear_deck_key(
+        &mut self,
+        deck_id: &str,
+        page_index: usize,
+        key_index: u8,
+    ) -> Result<(), String> {
+        match self.request(&DaemonCommand::ClearDeckKey {
+            deck_id: deck_id.to_string(),
+            page_index,
+            key_index,
+        }) {
+            Some(DaemonResponse::Ok) => Ok(()),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -364,6 +465,7 @@ mod tests {
         ));
         assert!(!client.push_deck_to_hardware("deck-1"));
         assert!(!client.reset_physical_deck("deck-1"));
+        assert!(client.clear_deck_key("deck-1", 0, 0).is_err());
         assert!(!client.is_connected());
     }
 

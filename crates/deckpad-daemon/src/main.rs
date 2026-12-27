@@ -82,9 +82,11 @@ fn main() -> Result<()> {
             }),
     };
 
-    let deck_store = DeckStore::default_decks_path()
+    let decks_path = DeckStore::default_decks_path();
+    let deck_store = decks_path
+        .as_ref()
         .filter(|path| path.is_file())
-        .map(|path| match DeckStore::load_from_file(&path) {
+        .map(|path| match DeckStore::load_from_file(path) {
             Ok(store) => {
                 info!(
                     path = %path.display(),
@@ -111,7 +113,8 @@ fn main() -> Result<()> {
         Some(library) => DaemonState::with_library(config, library.sounds, library.categories),
         None => DaemonState::new(config),
     };
-    state.deck_store = deck_store;
+    state.install_deck_store(deck_store);
+    state.decks_path = decks_path;
     state.backend_name = audio.name().to_string();
     state.config_path = config_path;
     state.library_path = SoundLibrary::default_library_path();

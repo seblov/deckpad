@@ -8,7 +8,7 @@ use deckpad_audio::{
     db_to_linear, decode_file, linear_to_db, routes_mic,
 };
 use deckpad_core::config::AppConfig;
-use deckpad_core::deck::{DeckAction, DeckKey, KeyVisual};
+use deckpad_core::deck::{DeckAction, DeckKey, DeckProfile, KeyVisual};
 use deckpad_core::ipc::{DaemonStatus, PhysicalDeckInfo};
 use deckpad_core::library::{DeckStore, SoundLibrary};
 use deckpad_core::sound::{Category, CategoryId, RoutingTarget, SoundEdit, SoundEntry, SoundId};
@@ -147,6 +147,11 @@ pub struct DaemonState {
     /// Where `library.json` is persisted on library sync; `None` keeps libraries in
     /// memory only (tests).
     pub library_path: Option<PathBuf>,
+    /// Where `decks.json` is persisted when deck profiles change; `None` keeps decks in
+    /// memory only (tests).
+    pub decks_path: Option<PathBuf>,
+    /// Bindings from deck ID to the `DeckProfile.id` stored in `deck_store`.
+    deck_profile_bindings: HashMap<String, String>,
     /// Whether a live speaker output stream is currently running.
     pub audio_stream_active: bool,
     /// Last error opening or switching the speaker output stream, if any.
@@ -209,6 +214,8 @@ impl DaemonState {
             hotkeys: HotkeyDispatcher::new(),
             config_path: None,
             library_path: None,
+            decks_path: None,
+            deck_profile_bindings: HashMap::new(),
             audio_stream_active: false,
             audio_error: None,
             cpal_backend: None,
@@ -933,6 +940,7 @@ impl DaemonState {
                         .get(&deck.id)
                         .copied()
                         .unwrap_or(DEFAULT_DECK_BRIGHTNESS),
+                    active_page: deck.active_page,
                 }
             })
             .collect();
@@ -972,22 +980,133 @@ impl DaemonState {
         let Some(kind) = self.decks.deck(deck_id).map(|deck| deck.kind) else {
             return;
         };
-        let Some(profile) = self
-            .deck_store
-            .profiles
-            .iter()
-            .find(|profile| profile.device_kind == kind)
-            .cloned()
-        else {
+        let bound_key = self.deck_profile_bindings.get(deck_id).cloned();
+        let profile = bound_key
+            .as_deref()
+            .and_then(|key| {
+                self.deck_store
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id.to_string() == key)
+            })
+            .or_else(|| {
+                // Prefer an unbound profile for legacy stores without per-deck bindings.
+                self.deck_store.profiles.iter().find(|profile| {
+                    profile.device_kind == kind
+                        && !self
+                            .deck_profile_bindings
+                            .values()
+                            .any(|key| *key == profile.id.to_string())
+                })
+            })
+            .or_else(|| {
+                self.deck_store
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.device_kind == kind)
+            })
+            .cloned();
+        let Some(profile) = profile else {
             return;
         };
+        let profile_key = profile.id.to_string();
+        let bound_to_other = self
+            .deck_profile_bindings
+            .iter()
+            .any(|(id, key)| id != deck_id && *key == profile_key);
         if let Err(err) = self.decks.assign_profile(deck_id, profile) {
             tracing::warn!(
                 deck_id = %deck_id,
                 error = %err,
                 "failed to assign stored Stream Deck profile"
             );
+            return;
         }
+        if !bound_to_other {
+            self.deck_profile_bindings
+                .insert(deck_id.to_string(), profile_key);
+        }
+    }
+
+    /// Replace the loaded deck store and seed per-deck bindings from its persisted mappings.
+    pub fn install_deck_store(&mut self, deck_store: DeckStore) {
+        self.deck_profile_bindings = deck_store
+            .bindings
+            .iter()
+            .map(|(deck_id, profile_id)| (deck_id.clone(), profile_id.to_string()))
+            .collect();
+        self.deck_store = deck_store;
+    }
+
+    /// Persist `deck_store` to `decks_path` when configured, logging failures.
+    fn save_deck_store(&self) {
+        let Some(path) = self.decks_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = self.deck_store.save_to_file(path) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to save deck store");
+        }
+    }
+
+    /// Mirror in-memory per-deck profile bindings into `deck_store.bindings` for persistence.
+    fn sync_deck_bindings(&mut self) {
+        let bindings = self
+            .deck_profile_bindings
+            .iter()
+            .filter_map(|(deck_id, profile_key)| {
+                self.deck_store
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id.to_string() == *profile_key)
+                    .map(|profile| (deck_id.clone(), profile.id))
+            })
+            .collect();
+        self.deck_store.bindings = bindings;
+    }
+
+    /// Store (or replace) the profile bound to `deck_id` in `deck_store`.
+    fn store_deck_profile(&mut self, deck_id: &str, profile: DeckProfile) {
+        let profile_key = profile.id.to_string();
+        let bound_key = self.deck_profile_bindings.get(deck_id).cloned();
+        let index = bound_key
+            .as_deref()
+            .and_then(|key| {
+                self.deck_store
+                    .profiles
+                    .iter()
+                    .position(|stored| stored.id.to_string() == key)
+            })
+            .or_else(|| {
+                self.deck_store
+                    .profiles
+                    .iter()
+                    .position(|stored| stored.id == profile.id)
+            })
+            .or_else(|| {
+                self.deck_store.profiles.iter().position(|stored| {
+                    stored.device_kind == profile.device_kind
+                        && !self
+                            .deck_profile_bindings
+                            .values()
+                            .any(|key| *key == stored.id.to_string())
+                })
+            });
+        match index {
+            Some(index) => self.deck_store.profiles[index] = profile,
+            None => self.deck_store.profiles.push(profile),
+        }
+        self.deck_profile_bindings
+            .insert(deck_id.to_string(), profile_key);
+        self.sync_deck_bindings();
+    }
+
+    /// Copy the deck's live profile into `deck_store` and save `decks.json`.
+    fn persist_deck_profile(&mut self, deck_id: &str) {
+        let Some(profile) = self.decks.profile(deck_id).cloned() else {
+            return;
+        };
+        self.store_deck_profile(deck_id, profile);
+        self.save_deck_store();
     }
 
     /// Playback state in the shape consumed by Stream Deck key rendering for one key.
@@ -1082,6 +1201,7 @@ impl DaemonState {
         self.decks
             .set_key_binding(deck_id, page, usize::from(key_index), key)
             .map_err(|err| err.to_string())?;
+        self.persist_deck_profile(deck_id);
         let playback = self
             .deck_playback_state_for_key(self.decks.resolve_key(deck_id, usize::from(key_index)));
         self.decks
@@ -1089,7 +1209,75 @@ impl DaemonState {
             .map_err(|err| err.to_string())
     }
 
-    /// Render and upload every key on the deck's active page.
+    /// Replace a physical deck's full profile, persist `decks.json`, and push the active page.
+    pub fn sync_deck_profile(&mut self, deck_id: &str, profile: DeckProfile) -> Result<(), String> {
+        self.decks
+            .assign_profile(deck_id, profile.clone())
+            .map_err(|err| err.to_string())?;
+        self.store_deck_profile(deck_id, profile);
+        self.save_deck_store();
+        self.push_deck_to_hardware(deck_id)
+    }
+
+    /// Return the deck's live profile and active page (`active_page` is 0 for unknown decks).
+    pub fn get_deck_profile(&self, deck_id: &str) -> (Option<DeckProfile>, usize) {
+        let profile = self.decks.profile(deck_id).cloned();
+        let active_page = self.decks.active_page(deck_id).unwrap_or(0);
+        (profile, active_page)
+    }
+
+    /// Switch the physical deck's active page and upload every key of that page.
+    pub fn set_deck_page(&mut self, deck_id: &str, page_index: usize) -> Result<(), String> {
+        self.decks
+            .switch_page(deck_id, page_index)
+            .map_err(|err| err.to_string())?;
+        self.push_deck_to_hardware(deck_id)
+    }
+
+    /// Update one key on a specific page, persist `decks.json`, and upload it when active.
+    pub fn bind_deck_key(
+        &mut self,
+        deck_id: &str,
+        page_index: usize,
+        key_index: u8,
+        key: DeckKey,
+    ) -> Result<(), String> {
+        self.decks
+            .set_key_binding(deck_id, page_index, usize::from(key_index), key)
+            .map_err(|err| err.to_string())?;
+        self.persist_deck_profile(deck_id);
+        if self.decks.active_page(deck_id) == Some(page_index) {
+            let playback = self
+                .deck_playback_state_for_key(self.decks.resolve_key(deck_id, usize::from(key_index)));
+            self.decks
+                .render_and_upload_key(deck_id, key_index, &playback)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Clear one key on a specific page, persist `decks.json`, and blank hardware when active.
+    pub fn clear_deck_key(
+        &mut self,
+        deck_id: &str,
+        page_index: usize,
+        key_index: u8,
+    ) -> Result<(), String> {
+        self.decks
+            .clear_key_binding(deck_id, page_index, usize::from(key_index))
+            .map_err(|err| err.to_string())?;
+        self.persist_deck_profile(deck_id);
+        if self.decks.active_page(deck_id) == Some(page_index) {
+            let playback = self.deck_playback_state_for_key(None);
+            self.decks
+                .render_and_upload_key(deck_id, key_index, &playback)
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Render and upload every key on the deck's active page; unbound keys render blank
+    /// so icons from a previously active page do not linger on hardware.
     pub fn push_deck_to_hardware(&mut self, deck_id: &str) -> Result<(), String> {
         let key_count = self
             .decks
@@ -1107,16 +1295,28 @@ impl DaemonState {
     }
 
     pub fn reset_physical_deck(&mut self, deck_id: &str) -> Result<(), String> {
-        self.decks.reset_deck(deck_id).map_err(|err| err.to_string())
+        self.decks.reset_deck(deck_id).map_err(|err| err.to_string())?;
+        self.sync_deck_bindings();
+        self.persist_deck_profile(deck_id);
+        Ok(())
     }
 
-    /// Apply actions emitted by [`ActionExecutor`] to daemon state.
+    /// Apply actions and page changes emitted by [`ActionExecutor`] to daemon state.
     pub fn apply_deck_events(&mut self, events: Vec<DeckEvent>) {
         for event in events {
-            let DeckEvent::Action { action, .. } = event else {
-                continue;
-            };
-            self.execute_deck_action(action);
+            match event {
+                DeckEvent::Action { action, .. } => self.execute_deck_action(action),
+                DeckEvent::PageChanged { deck_id, .. } => {
+                    if let Err(err) = self.push_deck_to_hardware(&deck_id) {
+                        tracing::warn!(
+                            deck_id = %deck_id,
+                            error = %err,
+                            "failed to upload Stream Deck keys after page change"
+                        );
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1689,5 +1889,116 @@ mod tests {
         assert!(!state.trigger_hotkey(f1));
         assert!(state.trigger_hotkey(f2));
         assert_eq!(state.playback.status, PlayStatus::Stopped);
+    }
+
+    fn connect_mock_deck(state: &mut DaemonState, deck_id: &str) {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage, DeckProfile};
+        use deckpad_streamdeck::MemoryTransport;
+        use deckpad_streamdeck::manager::ConnectedDeck;
+
+        let profile = DeckProfile {
+            id: uuid::Uuid::new_v4(),
+            name: "Connected".into(),
+            device_kind: DeckDeviceKind::ElgatoMk2,
+            pages: vec![DeckPage {
+                id: uuid::Uuid::new_v4(),
+                name: "Main".into(),
+                keys: Default::default(),
+            }],
+        };
+        state
+            .decks
+            .connect_deck(
+                ConnectedDeck {
+                    id: deck_id.into(),
+                    serial: None,
+                    kind: DeckDeviceKind::ElgatoMk2,
+                    active_page: 0,
+                },
+                Box::new(MemoryTransport::new()),
+                profile,
+            )
+            .unwrap();
+    }
+
+    fn mk2_profile(name: &str, label: &str) -> DeckProfile {
+        use deckpad_core::deck::{DeckDeviceKind, DeckPage};
+
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert(
+            0,
+            DeckKey {
+                visual: KeyVisual {
+                    label: label.into(),
+                    ..KeyVisual::default()
+                },
+                action: DeckAction::StopAll,
+            },
+        );
+        DeckProfile {
+            id: uuid::Uuid::new_v4(),
+            name: name.into(),
+            device_kind: DeckDeviceKind::ElgatoMk2,
+            pages: vec![DeckPage {
+                id: uuid::Uuid::new_v4(),
+                name: "Main".into(),
+                keys,
+            }],
+        }
+    }
+
+    #[test]
+    fn two_same_model_decks_persist_and_restore_their_own_bound_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "deckpad-daemon-bindings-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let decks_path = dir.join("decks.json");
+
+        let mut state = DaemonState::with_library(
+            AppConfig::default(),
+            vec![sound(1, "One", None)],
+            Vec::new(),
+        );
+        state.decks_path = Some(decks_path.clone());
+        connect_mock_deck(&mut state, "mk2-a");
+        connect_mock_deck(&mut state, "mk2-b");
+
+        let profile_a = mk2_profile("Profile A", "Alpha");
+        let profile_b = mk2_profile("Profile B", "Beta");
+        state.sync_deck_profile("mk2-a", profile_a.clone()).unwrap();
+        state.sync_deck_profile("mk2-b", profile_b.clone()).unwrap();
+
+        let saved = DeckStore::load_from_file(&decks_path).unwrap();
+        assert_eq!(saved.profiles.len(), 2);
+        assert_eq!(saved.bindings.get("mk2-a"), Some(&profile_a.id));
+        assert_eq!(saved.bindings.get("mk2-b"), Some(&profile_b.id));
+
+        // Simulate a daemon restart: reload decks.json, reconnect both decks in reverse
+        // order, and verify each deck restores its own bound profile.
+        let mut restarted =
+            DaemonState::with_library(AppConfig::default(), Vec::new(), Vec::new());
+        restarted.decks_path = Some(decks_path.clone());
+        restarted.install_deck_store(DeckStore::load_from_file(&decks_path).unwrap());
+        connect_mock_deck(&mut restarted, "mk2-b");
+        connect_mock_deck(&mut restarted, "mk2-a");
+        restarted.apply_stored_profile_for_deck("mk2-b");
+        restarted.apply_stored_profile_for_deck("mk2-a");
+
+        assert_eq!(
+            restarted.decks.profile("mk2-a").unwrap().pages[0].keys[&0]
+                .visual
+                .label,
+            "Alpha"
+        );
+        assert_eq!(
+            restarted.decks.profile("mk2-b").unwrap().pages[0].keys[&0]
+                .visual
+                .label,
+            "Beta"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

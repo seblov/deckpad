@@ -179,6 +179,9 @@ impl SoundLibrary {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeckStore {
     pub profiles: Vec<DeckProfile>,
+    /// Persistent mapping from physical deck ID / serial to profile ID.
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, uuid::Uuid>,
 }
 
 impl DeckStore {
@@ -588,6 +591,7 @@ mod tests {
                     keys: Default::default(),
                 }],
             }],
+            bindings: Default::default(),
         };
 
         store.save_to_file(&path).expect("save deck store");

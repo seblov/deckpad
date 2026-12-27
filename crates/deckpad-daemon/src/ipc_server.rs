@@ -129,6 +129,43 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
                 Err(err) => DaemonResponse::Error(err),
             }
         }
+        DaemonCommand::SyncDeckProfile { deck_id, profile } => {
+            match state.sync_deck_profile(&deck_id, profile) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(err) => DaemonResponse::Error(err),
+            }
+        }
+        DaemonCommand::GetDeckProfile { deck_id } => {
+            let (profile, active_page) = state.get_deck_profile(&deck_id);
+            DaemonResponse::DeckProfile {
+                profile,
+                active_page,
+            }
+        }
+        DaemonCommand::SetDeckPage {
+            deck_id,
+            page_index,
+        } => match state.set_deck_page(&deck_id, page_index) {
+            Ok(()) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error(err),
+        },
+        DaemonCommand::BindDeckKey {
+            deck_id,
+            page_index,
+            key_index,
+            key,
+        } => match state.bind_deck_key(&deck_id, page_index, key_index, key) {
+            Ok(()) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error(err),
+        },
+        DaemonCommand::ClearDeckKey {
+            deck_id,
+            page_index,
+            key_index,
+        } => match state.clear_deck_key(&deck_id, page_index, key_index) {
+            Ok(()) => DaemonResponse::Ok,
+            Err(err) => DaemonResponse::Error(err),
+        },
     }
 }
 
@@ -487,7 +524,7 @@ mod tests {
     use deckpad_core::config::AppConfig;
     use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
     use deckpad_core::ipc::{DaemonStatus, decode_frame, encode_frame};
-    use deckpad_core::library::SoundLibrary;
+    use deckpad_core::library::{DeckStore, SoundLibrary};
     use deckpad_core::sound::{RoutingTarget, SoundEdit, SoundEntry, SoundId};
     use deckpad_streamdeck::MemoryTransport;
     use deckpad_streamdeck::manager::ConnectedDeck;
@@ -1443,12 +1480,486 @@ mod tests {
             DaemonCommand::ResetPhysicalDeck {
                 deck_id: "missing".into(),
             },
+            DaemonCommand::SyncDeckProfile {
+                deck_id: "missing".into(),
+                profile: DeckProfile {
+                    id: Uuid::new_v4(),
+                    name: "Missing".into(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: Vec::new(),
+                },
+            },
+            DaemonCommand::SetDeckPage {
+                deck_id: "missing".into(),
+                page_index: 0,
+            },
+            DaemonCommand::BindDeckKey {
+                deck_id: "missing".into(),
+                page_index: 0,
+                key_index: 0,
+                key: DeckKey {
+                    visual: KeyVisual::default(),
+                    action: DeckAction::StopAll,
+                },
+            },
+            DaemonCommand::ClearDeckKey {
+                deck_id: "missing".into(),
+                page_index: 0,
+                key_index: 0,
+            },
         ] {
             assert!(matches!(
                 dispatch_ipc(&mut state, command),
                 DaemonResponse::Error(_)
             ));
         }
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::GetDeckProfile {
+                    deck_id: "missing".into(),
+                }
+            ),
+            DaemonResponse::DeckProfile {
+                profile: None,
+                active_page: 0,
+            }
+        );
+    }
+
+    fn key_with_label(label: &str, action: DeckAction) -> DeckKey {
+        DeckKey {
+            visual: KeyVisual {
+                label: label.into(),
+                ..KeyVisual::default()
+            },
+            action,
+        }
+    }
+
+    #[test]
+    fn sync_deck_profile_navigates_pages_on_mock_hardware_and_persists() {
+        let dir = std::env::temp_dir().join(format!("deckpad-daemon-decks-{}", Uuid::new_v4()));
+        let decks_path = dir.join("decks.json");
+        let mut state = state_with_sounds();
+        state.decks_path = Some(decks_path.clone());
+        let sound_id = state.sounds[1].id;
+        let probe = connect_mock_mk2(&mut state, "mk2-1");
+
+        let mut page0_keys = BTreeMap::new();
+        page0_keys.insert(
+            0usize,
+            DeckKey {
+                visual: KeyVisual {
+                    label: "Folder".into(),
+                    background_hex: Some("#112233".into()),
+                    ..KeyVisual::default()
+                },
+                action: DeckAction::SwitchPage { page_index: 1 },
+            },
+        );
+        page0_keys.insert(
+            5usize,
+            key_with_label(
+                "HomeOnly",
+                DeckAction::PlaySound {
+                    sound_id,
+                    routing: None,
+                },
+            ),
+        );
+        let mut page1_keys = BTreeMap::new();
+        page1_keys.insert(
+            0usize,
+            DeckKey {
+                visual: KeyVisual {
+                    label: "Play".into(),
+                    background_hex: Some("#ff8800".into()),
+                    ..KeyVisual::default()
+                },
+                action: DeckAction::PlaySound {
+                    sound_id,
+                    routing: None,
+                },
+            },
+        );
+        page1_keys.insert(
+            1usize,
+            key_with_label("Back", DeckAction::SwitchPage { page_index: 0 }),
+        );
+        let profile = DeckProfile {
+            id: Uuid::new_v4(),
+            name: "Two Pages".into(),
+            device_kind: DeckDeviceKind::ElgatoMk2,
+            pages: vec![
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Home".into(),
+                    keys: page0_keys,
+                },
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Folder".into(),
+                    keys: page1_keys,
+                },
+            ],
+        };
+
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::SyncDeckProfile {
+                    deck_id: "mk2-1".into(),
+                    profile: profile.clone(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        assert_eq!(
+            DeckStore::load_from_file(&decks_path).unwrap().profiles,
+            vec![profile.clone()]
+        );
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::GetDeckProfile {
+                    deck_id: "mk2-1".into(),
+                },
+            ),
+            DaemonResponse::DeckProfile {
+                profile: Some(profile.clone()),
+                active_page: 0,
+            }
+        );
+        let (decks, _) = state.list_physical_decks();
+        assert_eq!(decks[0].active_page, 0);
+
+        let page0_reports = probe.take_written_reports();
+        let page0_keys_uploaded: BTreeSet<u8> = page0_reports.iter().map(|r| r[2]).collect();
+        assert_eq!(page0_keys_uploaded, (0..15u8).collect());
+        let page0_folder_jpeg = key_jpeg(&page0_reports, 0);
+        let page0_home_only_jpeg = key_jpeg(&page0_reports, 5);
+        let blank_jpeg = key_jpeg(&page0_reports, 1);
+        assert!(!page0_folder_jpeg.is_empty());
+        assert!(!page0_home_only_jpeg.is_empty());
+        assert_ne!(page0_home_only_jpeg, blank_jpeg);
+
+        let state = Arc::new(Mutex::new(state));
+        let mut previous = HashMap::new();
+        probe.push_input_report(mk2_key_report(&[0]));
+        poll_physical_decks_once(&state, &mut previous);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.decks.active_page("mk2-1"), Some(1));
+            let (decks, _) = guard.list_physical_decks();
+            assert_eq!(decks[0].active_page, 1);
+        }
+        let page1_reports = probe.take_written_reports();
+        let page1_keys_uploaded: BTreeSet<u8> = page1_reports.iter().map(|r| r[2]).collect();
+        assert_eq!(page1_keys_uploaded, (0..15u8).collect());
+        let page1_play_jpeg = key_jpeg(&page1_reports, 0);
+        assert!(!page1_play_jpeg.is_empty());
+        assert_ne!(page1_play_jpeg, page0_folder_jpeg);
+        assert_eq!(
+            key_jpeg(&page1_reports, 5),
+            blank_jpeg,
+            "empty slot on page 1 must overwrite page 0's icon"
+        );
+
+        probe.push_input_report(mk2_key_report(&[]));
+        poll_physical_decks_once(&state, &mut previous);
+        probe.push_input_report(mk2_key_report(&[1]));
+        poll_physical_decks_once(&state, &mut previous);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.decks.active_page("mk2-1"), Some(0));
+            let (decks, _) = guard.list_physical_decks();
+            assert_eq!(decks[0].active_page, 0);
+        }
+        let back_reports = probe.take_written_reports();
+        let back_keys_uploaded: BTreeSet<u8> = back_reports.iter().map(|r| r[2]).collect();
+        assert_eq!(back_keys_uploaded, (0..15u8).collect());
+        assert_eq!(key_jpeg(&back_reports, 0), page0_folder_jpeg);
+        assert_eq!(key_jpeg(&back_reports, 5), page0_home_only_jpeg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_deck_key_persists_and_updates_profile() {
+        let dir = std::env::temp_dir().join(format!("deckpad-daemon-bind-{}", Uuid::new_v4()));
+        let decks_path = dir.join("decks.json");
+        let mut state = state_with_sounds();
+        state.decks_path = Some(decks_path.clone());
+        let sound_id = state.sounds[0].id;
+        let probe = connect_mock_mk2(&mut state, "mk2-1");
+        let profile = DeckProfile {
+            id: Uuid::new_v4(),
+            name: "Two Pages".into(),
+            device_kind: DeckDeviceKind::ElgatoMk2,
+            pages: vec![
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Home".into(),
+                    keys: BTreeMap::new(),
+                },
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Folder".into(),
+                    keys: BTreeMap::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::SyncDeckProfile {
+                    deck_id: "mk2-1".into(),
+                    profile: profile.clone(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        probe.take_written_reports();
+
+        let folder_key = DeckKey {
+            visual: KeyVisual {
+                label: "Clap".into(),
+                icon_path: Some(PathBuf::from(r"C:\icons\clap.png")),
+                background_hex: Some("#00ff00".into()),
+                text_color_hex: Some("#ffffff".into()),
+                show_progress: true,
+            },
+            action: DeckAction::PlaySound {
+                sound_id,
+                routing: Some(RoutingTarget::MicOnly),
+            },
+        };
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::BindDeckKey {
+                    deck_id: "mk2-1".into(),
+                    page_index: 1,
+                    key_index: 3,
+                    key: folder_key.clone(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        assert!(
+            probe.take_written_reports().is_empty(),
+            "binding an inactive page must not upload to hardware"
+        );
+        let DaemonResponse::DeckProfile {
+            profile: Some(updated),
+            active_page,
+        } = dispatch_ipc(
+            &mut state,
+            DaemonCommand::GetDeckProfile {
+                deck_id: "mk2-1".into(),
+            },
+        )
+        else {
+            panic!("expected profile response");
+        };
+        assert_eq!(active_page, 0);
+        assert_eq!(updated.pages[1].keys.get(&3), Some(&folder_key));
+        assert_eq!(updated.pages[0].keys.get(&3), None);
+        let saved = DeckStore::load_from_file(&decks_path).unwrap();
+        assert_eq!(saved.profiles.len(), 1);
+        assert_eq!(saved.profiles[0].pages[1].keys.get(&3), Some(&folder_key));
+
+        let active_key = key_with_label(
+            "One",
+            DeckAction::PlaySound {
+                sound_id,
+                routing: None,
+            },
+        );
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::BindDeckKey {
+                    deck_id: "mk2-1".into(),
+                    page_index: 0,
+                    key_index: 0,
+                    key: active_key.clone(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let reports = probe.take_written_reports();
+        assert!(!reports.is_empty());
+        assert!(reports.iter().all(|report| report[2] == 0));
+        assert_eq!(
+            DeckStore::load_from_file(&decks_path)
+                .unwrap()
+                .profiles[0]
+                .pages[0]
+                .keys
+                .get(&0),
+            Some(&active_key)
+        );
+
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::SetDeckPage {
+                    deck_id: "mk2-1".into(),
+                    page_index: 1,
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let page1_reports = probe.take_written_reports();
+        let keys_uploaded: BTreeSet<u8> = page1_reports.iter().map(|report| report[2]).collect();
+        assert_eq!(keys_uploaded, (0..15u8).collect());
+        assert!(matches!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::GetDeckProfile {
+                    deck_id: "mk2-1".into(),
+                },
+            ),
+            DaemonResponse::DeckProfile {
+                active_page: 1,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_deck_key_preserves_active_page_persists_and_blanks_hardware() {
+        let dir = std::env::temp_dir().join(format!("deckpad-daemon-clear-{}", Uuid::new_v4()));
+        let decks_path = dir.join("decks.json");
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = state_with_sounds();
+        state.decks_path = Some(decks_path.clone());
+        let sound_id = state.sounds[0].id;
+        let probe = connect_mock_mk2(&mut state, "mk2-1");
+
+        let mut page0_keys = BTreeMap::new();
+        page0_keys.insert(
+            0usize,
+            key_with_label(
+                "Home",
+                DeckAction::PlaySound {
+                    sound_id,
+                    routing: None,
+                },
+            ),
+        );
+        let mut page1_keys = BTreeMap::new();
+        page1_keys.insert(
+            0usize,
+            key_with_label(
+                "Page1",
+                DeckAction::PlaySound {
+                    sound_id,
+                    routing: None,
+                },
+            ),
+        );
+        let profile = DeckProfile {
+            id: Uuid::new_v4(),
+            name: "Two Pages".into(),
+            device_kind: DeckDeviceKind::ElgatoMk2,
+            pages: vec![
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Home".into(),
+                    keys: page0_keys,
+                },
+                DeckPage {
+                    id: Uuid::new_v4(),
+                    name: "Folder".into(),
+                    keys: page1_keys,
+                },
+            ],
+        };
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::SyncDeckProfile {
+                    deck_id: "mk2-1".into(),
+                    profile: profile.clone(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::SetDeckPage {
+                    deck_id: "mk2-1".into(),
+                    page_index: 1,
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        probe.take_written_reports();
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::PushDeckToHardware {
+                    deck_id: "mk2-1".into(),
+                },
+            ),
+            DaemonResponse::Ok
+        );
+        let before = probe.take_written_reports();
+        let bound_jpeg = key_jpeg(&before, 0);
+        let blank_jpeg = key_jpeg(&before, 1);
+        assert!(!bound_jpeg.is_empty());
+        assert_ne!(bound_jpeg, blank_jpeg);
+
+        assert_eq!(
+            dispatch_ipc(
+                &mut state,
+                DaemonCommand::ClearDeckKey {
+                    deck_id: "mk2-1".into(),
+                    page_index: 1,
+                    key_index: 0,
+                },
+            ),
+            DaemonResponse::Ok
+        );
+
+        assert_eq!(state.decks.active_page("mk2-1"), Some(1));
+        let DaemonResponse::DeckProfile {
+            profile: Some(updated),
+            active_page,
+        } = dispatch_ipc(
+            &mut state,
+            DaemonCommand::GetDeckProfile {
+                deck_id: "mk2-1".into(),
+            },
+        )
+        else {
+            panic!("expected profile response");
+        };
+        assert_eq!(active_page, 1);
+        assert_eq!(updated.pages[1].keys.get(&0), None);
+        assert!(updated.pages[0].keys.contains_key(&0));
+
+        let saved = DeckStore::load_from_file(&decks_path).unwrap();
+        assert_eq!(saved.profiles[0].pages[1].keys.get(&0), None);
+        assert!(saved.profiles[0].pages[0].keys.contains_key(&0));
+        assert_eq!(saved.bindings.get("mk2-1"), Some(&profile.id));
+
+        let reports = probe.take_written_reports();
+        assert!(!reports.is_empty());
+        assert!(
+            reports
+                .iter()
+                .all(|report| report.len() == 1024 && report[2] == 0)
+        );
+        assert_eq!(key_jpeg(&reports, 0), blank_jpeg);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

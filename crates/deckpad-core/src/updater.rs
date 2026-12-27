@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -499,6 +499,18 @@ pub fn download_and_apply_update(
     apply_downloaded_update(&downloaded_path, install_kind, checksum_verified)
 }
 
+/// Silent, unattended installer flags for the Windows Inno Setup updater.
+pub fn windows_silent_installer_args() -> &'static [&'static str] {
+    &[
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/SP-",
+    ]
+}
+
 /// Apply or launch an already-downloaded installer package.
 pub fn apply_downloaded_update(
     downloaded_path: &Path,
@@ -507,16 +519,40 @@ pub fn apply_downloaded_update(
 ) -> Result<ApplyOutcome, UpdateError> {
     match install_kind {
         InstallKind::WindowsSetupExe => {
-            Command::new(downloaded_path)
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // Stop the daemon first so the installer can replace its binary.
+                let _ = Command::new("taskkill")
+                    .args(["/IM", "deckpad-daemon.exe", "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[allow(unused_mut)]
+            let mut installer = Command::new(downloaded_path);
+            installer
+                .args(windows_silent_installer_args())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                installer.creation_flags(CREATE_NO_WINDOW);
+            }
+            installer
                 .spawn()
                 .map_err(|err| UpdateError::Apply(format!("could not launch installer: {err}")))?;
             Ok(ApplyOutcome {
                 downloaded_path: downloaded_path.to_path_buf(),
                 checksum_verified,
-                message: format!(
-                    "Launched Windows installer ({}). Close DeckPad to finish upgrading.",
-                    downloaded_path.display()
-                ),
+                message: "Installing DeckPad update silently — DeckPad will restart automatically..."
+                    .into(),
                 should_exit_app: true,
             })
         }
@@ -751,5 +787,20 @@ mod tests {
             Some(hash)
         );
         assert_eq!(parse_sha256sums(&text, "missing.deb"), None);
+    }
+
+    #[test]
+    fn windows_silent_installer_args_are_unattended() {
+        let args = windows_silent_installer_args();
+        for expected in [
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/FORCECLOSEAPPLICATIONS",
+            "/SP-",
+        ] {
+            assert!(args.contains(&expected), "missing installer flag {expected}");
+        }
     }
 }

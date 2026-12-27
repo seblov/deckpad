@@ -1,7 +1,7 @@
 //! Typed IPC protocol between `deckpad-daemon` and clients (`deckpad-gui`, `deckpad-cli`).
 
 use crate::config::AppConfig;
-use crate::deck::DeckDeviceKind;
+use crate::deck::{DeckDeviceKind, DeckKey, DeckProfile};
 use crate::library::SoundLibrary;
 use crate::sound::{RoutingTarget, SoundId};
 use serde::de::DeserializeOwned;
@@ -160,6 +160,32 @@ pub enum DaemonCommand {
     ResetPhysicalDeck {
         deck_id: String,
     },
+    /// Replace a physical deck's full multi-page profile and persist `decks.json`.
+    SyncDeckProfile {
+        deck_id: String,
+        profile: DeckProfile,
+    },
+    GetDeckProfile {
+        deck_id: String,
+    },
+    /// Switch the physical deck's active page and upload its keys to hardware.
+    SetDeckPage {
+        deck_id: String,
+        page_index: usize,
+    },
+    /// Bind one key on a specific page, persist `decks.json`, and upload if active.
+    BindDeckKey {
+        deck_id: String,
+        page_index: usize,
+        key_index: u8,
+        key: DeckKey,
+    },
+    /// Clear one key on a specific page, persist `decks.json`, and blank hardware slot if active.
+    ClearDeckKey {
+        deck_id: String,
+        page_index: usize,
+        key_index: u8,
+    },
 }
 
 /// One audio endpoint exposed for input/output device selection.
@@ -182,6 +208,8 @@ pub struct PhysicalDeckInfo {
     pub rows: u8,
     pub cols: u8,
     pub brightness: u8,
+    #[serde(default)]
+    pub active_page: usize,
 }
 
 /// Synchronous responses from `deckpad-daemon`.
@@ -195,6 +223,10 @@ pub enum DaemonResponse {
     PhysicalDecks {
         decks: Vec<PhysicalDeckInfo>,
         elgato_software_running: bool,
+    },
+    DeckProfile {
+        profile: Option<DeckProfile>,
+        active_page: usize,
     },
     Error(String),
 }
@@ -361,6 +393,7 @@ mod tests {
             rows: 3,
             cols: 5,
             brightness: 80,
+            active_page: 0,
         }
     }
 
@@ -401,6 +434,35 @@ mod tests {
             },
             DaemonCommand::ResetPhysicalDeck {
                 deck_id: "deck-1".to_string(),
+            },
+            DaemonCommand::SyncDeckProfile {
+                deck_id: "deck-1".to_string(),
+                profile: DeckProfile {
+                    id: uuid::Uuid::new_v4(),
+                    name: "Sync Test".to_string(),
+                    device_kind: DeckDeviceKind::ElgatoMk2,
+                    pages: vec![crate::deck::DeckPage {
+                        id: uuid::Uuid::new_v4(),
+                        name: "Main".to_string(),
+                        keys: std::collections::BTreeMap::new(),
+                    }],
+                },
+            },
+            DaemonCommand::GetDeckProfile {
+                deck_id: "deck-1".to_string(),
+            },
+            DaemonCommand::SetDeckPage {
+                deck_id: "deck-1".to_string(),
+                page_index: 1,
+            },
+            DaemonCommand::BindDeckKey {
+                deck_id: "deck-1".to_string(),
+                page_index: 0,
+                key_index: 2,
+                key: DeckKey {
+                    visual: crate::deck::KeyVisual::default(),
+                    action: crate::deck::DeckAction::StopAll,
+                },
             },
         ];
 
@@ -451,6 +513,10 @@ mod tests {
             DaemonResponse::PhysicalDecks {
                 decks: Vec::new(),
                 elgato_software_running: false,
+            },
+            DaemonResponse::DeckProfile {
+                profile: None,
+                active_page: 0,
             },
         ];
 

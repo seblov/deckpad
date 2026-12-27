@@ -516,7 +516,7 @@ impl DeckPadApp {
             UpdateUiState::Idle => {
                 secondary_text(
                     ui,
-                    "Checks GitHub Releases (seblov/deckpad) for newer installers.",
+                    "Checks GitHub Releases (seblov/deckpad) for newer installers. Installing an update closes DeckPad, updates silently in the background, and relaunches automatically.",
                 );
             }
             UpdateUiState::Checking => {
@@ -574,10 +574,15 @@ impl DeckPadApp {
                     secondary_text(ui, preview);
                 }
                 ui.add_space(8.0);
+                secondary_text(
+                    ui,
+                    "DeckPad will close, install the update silently in the background, and relaunch automatically.",
+                );
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
                     if release.matched_asset.is_some()
-                        && theme::button(ui, "Download & Install Update", ButtonKind::Primary, true)
+                        && theme::button(ui, "Install Update & Relaunch", ButtonKind::Primary, true)
                             .clicked()
                     {
                         self.download_and_install_update_async(release.clone());
@@ -596,7 +601,12 @@ impl DeckPadApp {
                     .as_ref()
                     .map(|a| a.name.as_str())
                     .unwrap_or(&release.tag_name);
-                secondary_text(ui, format!("Downloading {asset_name}..."));
+                secondary_text(
+                    ui,
+                    format!(
+                        "Downloading {asset_name}... DeckPad will then close, install silently, and relaunch automatically."
+                    ),
+                );
             }
             UpdateUiState::Applied(outcome) => {
                 let verified = if outcome.checksum_verified {

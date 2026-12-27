@@ -2,9 +2,8 @@
 
 use super::{field_label, secondary_text, section_heading};
 use crate::app::{
-    DeckModel, DeckPadApp, KEY_COLOR_PRESETS, VIRTUAL_DECK_ID, action_summary,
-    default_sound_color_hex, hex_string, key_color, lighten, normalize_hex, parse_hex_color,
-    truncate_label, wrap_label,
+    DeckModel, DeckPadApp, KEY_COLOR_PRESETS, action_summary, default_sound_color_hex, key_color,
+    lighten, normalize_hex, parse_hex_color, truncate_label, wrap_label,
 };
 use crate::theme::{self, ButtonKind, colors};
 use deckpad_core::deck::{DeckAction, MediaKey};
@@ -202,9 +201,11 @@ impl DeckPadApp {
     }
 
     fn ui_deck_grid(&mut self, ui: &mut egui::Ui) {
-        let is_virtual = self.is_virtual_deck_selected();
         let (rows, cols) = self.selected_deck_grid();
         let (rows, cols) = (usize::from(rows), usize::from(cols));
+        let pages = self.page_names();
+        let active_page = self.current_page_index();
+        let mut goto_page: Option<usize> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
             section_heading(ui, "Deck keys");
@@ -213,19 +214,49 @@ impl DeckPadApp {
                     .small()
                     .color(colors::TEXT_SECONDARY),
             );
-            if is_virtual {
+            if !pages.is_empty() {
                 ui.add_space(8.0);
-                let pages = self.page_names();
-                let active_page = self.current_page_index();
-                for (index, name) in pages.iter().enumerate() {
-                    if theme::choice_button(ui, name, active_page == index).clicked()
-                        && active_page != index
-                    {
-                        self.select_deck_page(index);
+                if active_page > 0 {
+                    if theme::button(ui, "← Back", ButtonKind::Ghost, true).clicked() {
+                        goto_page = Some(0);
                     }
+                    let current_name = pages
+                        .get(active_page)
+                        .map(|name| truncate_label(name, 28))
+                        .unwrap_or_default();
+                    ui.label(
+                        RichText::new(format!("Page 1 › {current_name}"))
+                            .small()
+                            .color(colors::TEXT_SECONDARY),
+                    );
                 }
+                field_label(ui, "Page / Folder");
+                let selected_text = pages
+                    .get(active_page)
+                    .map(|name| format!("Page {} · {name}", active_page + 1))
+                    .unwrap_or_else(|| "Page 1".into());
+                egui::ComboBox::from_id_salt("deck_page_selector")
+                    .selected_text(selected_text)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for (index, name) in pages.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    index == active_page,
+                                    format!("Page {} · {name}", index + 1),
+                                )
+                                .clicked()
+                                && index != active_page
+                            {
+                                goto_page = Some(index);
+                            }
+                        }
+                    });
             }
         });
+        if let Some(page_index) = goto_page {
+            self.select_deck_page(page_index);
+        }
         ui.add_space(12.0);
         if rows == 0 || cols == 0 {
             secondary_text(ui, "This deck reports no keys.");
@@ -239,6 +270,7 @@ impl DeckPadApp {
         let cell_h = (cell_w * 0.9).max(44.0);
         let now = Instant::now();
         let mut clicked: Option<usize> = None;
+        let mut double_clicked_page: Option<usize> = None;
         let grid_id = self
             .selected_physical_deck
             .clone()
@@ -254,67 +286,50 @@ impl DeckPadApp {
                         for row in 0..rows {
                             for col in 0..cols {
                                 let key_index = row * cols + col;
-                                let virtual_key = if is_virtual {
-                                    self.deck.resolve_key(VIRTUAL_DECK_ID, key_index).cloned()
-                                } else {
-                                    None
-                                };
-                                let physical_binding = if is_virtual {
-                                    None
-                                } else {
-                                    self.physical_key_binding(key_index).cloned()
-                                };
-
-                                let label = if let Some(binding) = &physical_binding {
-                                    if !binding.label.trim().is_empty() {
-                                        binding.label.clone()
-                                    } else if let Some(sound) = binding
-                                        .sound_index
-                                        .and_then(|index| self.list.sounds.get(index))
-                                    {
-                                        sound.title.clone()
-                                    } else {
-                                        String::new()
-                                    }
-                                } else {
-                                    virtual_key
-                                        .as_ref()
-                                        .map(|key| key.visual.label.clone())
-                                        .unwrap_or_default()
-                                };
-
-                                let base_color = if let Some(binding) = &physical_binding {
-                                    parse_hex_color(&binding.color_hex)
-                                        .unwrap_or_else(|| {
-                                            parse_hex_color(default_sound_color_hex(
-                                                binding
-                                                    .sound_index
-                                                    .unwrap_or(key_index),
-                                            ))
-                                            .unwrap_or(colors::INTERACTIVE)
-                                        })
-                                } else if let Some(key) = &virtual_key {
-                                    key_color(key)
-                                } else {
-                                    colors::INTERACTIVE
-                                };
-                                let unbound = if is_virtual {
-                                    virtual_key.is_none()
-                                } else {
-                                    physical_binding.is_none()
-                                };
+                                let key = self.selected_key_for_page(key_index);
+                                let label = key
+                                    .as_ref()
+                                    .map(|binding| binding.visual.label.clone())
+                                    .unwrap_or_default();
+                                let base_color = key
+                                    .as_ref()
+                                    .map(key_color)
+                                    .unwrap_or(colors::INTERACTIVE);
+                                let unbound = key.is_none();
                                 let selected = self.selected_key == Some(key_index);
                                 let flashing = self.key_is_flashing(key_index, now);
-                                let playing = virtual_key
+                                let playing = key
                                     .as_ref()
                                     .is_some_and(|binding| self.key_is_playing(binding, now));
                                 let progress = if playing {
-                                    virtual_key
-                                        .as_ref()
+                                    key.as_ref()
                                         .map(|binding| self.playback_progress(binding, now))
                                         .unwrap_or(0.0)
                                 } else {
                                     0.0
+                                };
+                                let icon_path = key
+                                    .as_ref()
+                                    .and_then(|binding| binding.visual.icon_path.clone());
+                                let nav_target = key.as_ref().and_then(|binding| match &binding.action {
+                                    DeckAction::SwitchPage { page_index } => Some(*page_index),
+                                    DeckAction::OpenFolder { folder_id } => {
+                                        self.page_index_for_folder(*folder_id)
+                                    }
+                                    _ => None,
+                                });
+                                let tooltip = match &key {
+                                    Some(binding) => format!(
+                                        "Key {}: {} ({})",
+                                        key_index + 1,
+                                        if binding.visual.label.is_empty() {
+                                            "Unnamed"
+                                        } else {
+                                            binding.visual.label.as_str()
+                                        },
+                                        action_summary(&binding.action)
+                                    ),
+                                    None => format!("Key {}: unbound", key_index + 1),
                                 };
 
                                 let (rect, response) = ui.allocate_exact_size(
@@ -330,32 +345,80 @@ impl DeckPadApp {
                                 } else {
                                     base_color
                                 };
-                                let painter = ui.painter();
-                                painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
-                                if selected {
-                                    painter.rect_stroke(
-                                        rect,
-                                        CornerRadius::same(theme::RADIUS),
-                                        Stroke::new(1.5, colors::TEXT),
-                                        StrokeKind::Inside,
-                                    );
-                                } else if flashing {
-                                    painter.rect_stroke(
-                                        rect,
-                                        CornerRadius::same(theme::RADIUS),
-                                        Stroke::new(2.0, colors::TEXT),
-                                        StrokeKind::Inside,
-                                    );
-                                } else {
-                                    painter.rect_stroke(
-                                        rect,
-                                        CornerRadius::same(theme::RADIUS),
-                                        Stroke::new(1.0, colors::HAIRLINE),
-                                        StrokeKind::Inside,
-                                    );
+                                {
+                                    let painter = ui.painter();
+                                    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS), fill);
+                                    if selected {
+                                        painter.rect_stroke(
+                                            rect,
+                                            CornerRadius::same(theme::RADIUS),
+                                            Stroke::new(1.5, colors::TEXT),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else if flashing {
+                                        painter.rect_stroke(
+                                            rect,
+                                            CornerRadius::same(theme::RADIUS),
+                                            Stroke::new(2.0, colors::TEXT),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else {
+                                        painter.rect_stroke(
+                                            rect,
+                                            CornerRadius::same(theme::RADIUS),
+                                            Stroke::new(1.0, colors::HAIRLINE),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                 }
 
-                                if label.is_empty() {
+                                let icon_texture = icon_path
+                                    .as_deref()
+                                    .and_then(|path| self.key_icon_texture(ui.ctx(), path));
+                                let painter = ui.painter();
+                                if let Some(texture) = icon_texture {
+                                    let inner = rect.shrink(4.0);
+                                    let uv = Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    );
+                                    painter.with_clip_rect(inner).image(
+                                        texture.id(),
+                                        inner,
+                                        uv,
+                                        Color32::WHITE,
+                                    );
+                                    if !label.is_empty() {
+                                        let strip_h = (rect.height() * 0.32).clamp(16.0, 26.0);
+                                        let strip = Rect::from_min_max(
+                                            egui::pos2(rect.left(), rect.bottom() - strip_h),
+                                            rect.max,
+                                        );
+                                        painter.rect_filled(
+                                            strip,
+                                            CornerRadius::same(theme::RADIUS),
+                                            Color32::from_black_alpha(170),
+                                        );
+                                        let font_size = (cell_w * 0.16).clamp(9.0, 12.0);
+                                        let max_chars = if cell_w < 52.0 {
+                                            6
+                                        } else if cell_w < 76.0 {
+                                            9
+                                        } else {
+                                            11
+                                        };
+                                        painter.text(
+                                            egui::pos2(
+                                                rect.center().x,
+                                                rect.bottom() - strip_h * 0.5,
+                                            ),
+                                            Align2::CENTER_CENTER,
+                                            truncate_label(&label, max_chars),
+                                            FontId::proportional(font_size),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                } else if label.is_empty() {
                                     painter.text(
                                         rect.center(),
                                         Align2::CENTER_CENTER,
@@ -390,58 +453,25 @@ impl DeckPadApp {
                                             text_color,
                                         );
                                     }
-                                    if playing {
-                                        let bar_width =
-                                            (rect.width() - 8.0) * progress.clamp(0.0, 1.0);
-                                        let bar_rect = Rect::from_min_size(
-                                            egui::pos2(rect.left() + 4.0, rect.bottom() - 6.0),
-                                            Vec2::new(bar_width.max(2.0), 3.0),
-                                        );
-                                        painter.rect_filled(
-                                            bar_rect,
-                                            CornerRadius::same(2),
-                                            colors::ACCENT,
-                                        );
-                                    }
+                                }
+                                if playing {
+                                    let bar_width =
+                                        (rect.width() - 8.0) * progress.clamp(0.0, 1.0);
+                                    let bar_rect = Rect::from_min_size(
+                                        egui::pos2(rect.left() + 4.0, rect.bottom() - 6.0),
+                                        Vec2::new(bar_width.max(2.0), 3.0),
+                                    );
+                                    painter.rect_filled(
+                                        bar_rect,
+                                        CornerRadius::same(2),
+                                        colors::ACCENT,
+                                    );
                                 }
 
-                                let tooltip = if is_virtual {
-                                    match &virtual_key {
-                                        Some(binding) => format!(
-                                            "Key {}: {} ({})",
-                                            key_index + 1,
-                                            if binding.visual.label.is_empty() {
-                                                "Unnamed"
-                                            } else {
-                                                binding.visual.label.as_str()
-                                            },
-                                            action_summary(&binding.action)
-                                        ),
-                                        None => format!("Key {}: unbound", key_index + 1),
-                                    }
-                                } else if let Some(binding) = &physical_binding {
-                                    let sound_name = binding
-                                        .sound_index
-                                        .and_then(|index| self.list.sounds.get(index))
-                                        .map(|sound| sound.title.as_str())
-                                        .unwrap_or("no sound");
-                                    format!(
-                                        "Key {}: {} ({})",
-                                        key_index + 1,
-                                        if binding.label.trim().is_empty() {
-                                            "Unnamed"
-                                        } else {
-                                            binding.label.as_str()
-                                        },
-                                        sound_name
-                                    )
-                                } else {
-                                    format!(
-                                        "Key {}: no binding saved — select it and use Save & Upload to Deck",
-                                        key_index + 1
-                                    )
-                                };
-                                if response.on_hover_text(tooltip).clicked() {
+                                let response = response.on_hover_text(tooltip);
+                                if response.double_clicked() && nav_target.is_some() {
+                                    double_clicked_page = nav_target;
+                                } else if response.clicked() {
                                     clicked = Some(key_index);
                                 }
                             }
@@ -450,7 +480,9 @@ impl DeckPadApp {
                     });
             });
 
-        if let Some(key_index) = clicked {
+        if let Some(page_index) = double_clicked_page {
+            self.select_deck_page(page_index);
+        } else if let Some(key_index) = clicked {
             self.press_selected_deck_key(key_index);
         }
     }
@@ -475,6 +507,8 @@ impl DeckPadApp {
                     self.sync_inspector_drafts(key_index);
                 }
                 let physical = !self.is_virtual_deck_selected();
+                let active_page = self.current_page_index();
+                let pages = self.page_names();
                 let sounds: Vec<(usize, String)> = self
                     .list
                     .sounds
@@ -497,7 +531,7 @@ impl DeckPadApp {
                 }
                 ui.add_space(12.0);
 
-                if !physical && self.selected_key_for_page(key_index).is_none() {
+                if self.selected_key_for_page(key_index).is_none() {
                     secondary_text(
                         ui,
                         "This key is unbound. Choose a sound or action to bind it.",
@@ -513,7 +547,7 @@ impl DeckPadApp {
                     ui.add_space(12.0);
                     field_label(ui, "Action");
                     ui.add_space(4.0);
-                    if let Some(action) = action_dropdown(ui, key_index, None) {
+                    if let Some(action) = action_dropdown(ui, active_page, None, &pages) {
                         self.set_key_action(key_index, action);
                     }
                     ui.add_space(12.0);
@@ -521,6 +555,14 @@ impl DeckPadApp {
                         .clicked()
                     {
                         let _ = self.bind_selected_sound_to_key(key_index);
+                    }
+                    if physical {
+                        ui.add_space(12.0);
+                        if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true)
+                            .clicked()
+                        {
+                            self.save_and_upload_selected_key();
+                        }
                     }
                     return;
                 }
@@ -531,7 +573,7 @@ impl DeckPadApp {
                 let label_changed =
                     theme::text_input(ui, &mut self.inspector_label, "Key label", label_width)
                         .changed();
-                if label_changed && !physical {
+                if label_changed {
                     let label = self.inspector_label.clone();
                     self.set_key_label(key_index, &label);
                 }
@@ -592,7 +634,7 @@ impl DeckPadApp {
                     self.inspector_color = hex.to_string();
                     color_changed = true;
                 }
-                if color_changed && !physical {
+                if color_changed {
                     let color = self.inspector_color.clone();
                     self.set_key_color(key_index, &color);
                 }
@@ -600,132 +642,123 @@ impl DeckPadApp {
 
                 field_label(ui, "Sound binding");
                 ui.add_space(4.0);
-                let selected_sound = if physical {
-                    self.inspector_sound
-                } else {
-                    match self.selected_key_for_page(key_index).map(|key| key.action) {
-                        Some(DeckAction::PlaySound { sound_id, .. }) => {
-                            self.sound_ids.iter().position(|id| *id == sound_id)
-                        }
-                        _ => None,
+                let selected_sound = match self.selected_key_for_page(key_index).map(|key| key.action) {
+                    Some(DeckAction::PlaySound { sound_id, .. }) => {
+                        self.sound_ids.iter().position(|id| *id == sound_id)
                     }
+                    _ => None,
                 };
                 if let Some(sound_index) =
                     sound_dropdown(ui, &sounds, selected_sound, "inspector_sound")
                 {
-                    if physical {
-                        self.inspector_sound = Some(sound_index);
-                        if let Some(sound) = self.list.sounds.get(sound_index) {
-                            if self.inspector_label.trim().is_empty() {
-                                self.inspector_label = truncate_label(&sound.title, 14);
-                            }
-                            if normalize_hex(&self.inspector_color).is_none() {
-                                self.inspector_color = sound
-                                    .color
-                                    .map(hex_string)
-                                    .unwrap_or_else(|| default_sound_color_hex(sound_index).to_string());
-                            }
-                        }
-                    } else {
-                        self.bind_sound_to_key(key_index, Some(sound_index));
-                        self.inspector_sound = Some(sound_index);
-                    }
+                    self.bind_sound_to_key(key_index, Some(sound_index));
+                    self.inspector_sound = Some(sound_index);
                 }
 
-                if physical {
-                    ui.add_space(16.0);
-                    if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true)
-                        .clicked()
-                    {
-                        self.save_and_upload_selected_key();
-                    }
-                } else {
-                    ui.add_space(12.0);
-                    field_label(ui, "Action");
-                    ui.add_space(4.0);
-                    let current_action = self.selected_key_for_page(key_index).map(|key| key.action);
-                    if let Some(action) = action_dropdown(ui, key_index, current_action.as_ref()) {
-                        self.set_key_action(key_index, action);
-                    }
-                    if let Some(action) = self.selected_key_for_page(key_index).map(|key| key.action) {
-                        ui.add_space(8.0);
-                        let field_width = (ui.available_width() - 2.0).max(100.0);
-                        match action {
-                            DeckAction::SendHotkey { mut chord } => {
-                                field_label(ui, "Hotkey chord (e.g. Ctrl+Shift+M)");
-                                ui.add_space(4.0);
-                                if theme::text_input(ui, &mut chord, "Ctrl+Shift+M", field_width)
-                                    .changed()
-                                {
-                                    self.set_key_action(key_index, DeckAction::SendHotkey { chord });
-                                }
-                            }
-                            DeckAction::OpenUrl { mut url } => {
-                                field_label(ui, "Website URL");
-                                ui.add_space(4.0);
-                                if theme::text_input(ui, &mut url, "https://...", field_width)
-                                    .changed()
-                                {
-                                    self.set_key_action(key_index, DeckAction::OpenUrl { url });
-                                }
-                            }
-                            DeckAction::RunCommand { mut program, args } => {
-                                field_label(ui, "App or command path");
-                                ui.add_space(4.0);
-                                if theme::text_input(
-                                    ui,
-                                    &mut program,
-                                    "notepad.exe or /usr/bin/app",
-                                    field_width,
-                                )
+                ui.add_space(12.0);
+                field_label(ui, "Action");
+                ui.add_space(4.0);
+                let current_action = self.selected_key_for_page(key_index).map(|key| key.action);
+                if let Some(action) =
+                    action_dropdown(ui, active_page, current_action.as_ref(), &pages)
+                {
+                    self.set_key_action(key_index, action);
+                }
+                if let Some(action) = self.selected_key_for_page(key_index).map(|key| key.action) {
+                    ui.add_space(8.0);
+                    let field_width = (ui.available_width() - 2.0).max(100.0);
+                    match action {
+                        DeckAction::SendHotkey { mut chord } => {
+                            field_label(ui, "Hotkey chord (e.g. Ctrl+Shift+M)");
+                            ui.add_space(4.0);
+                            if theme::text_input(ui, &mut chord, "Ctrl+Shift+M", field_width)
                                 .changed()
-                                {
-                                    self.set_key_action(
-                                        key_index,
-                                        DeckAction::RunCommand { program, args },
-                                    );
-                                }
+                            {
+                                self.set_key_action(key_index, DeckAction::SendHotkey { chord });
                             }
-                            DeckAction::TypeText {
-                                mut text,
-                                mut press_enter,
-                            } => {
-                                field_label(ui, "Text to type");
-                                ui.add_space(4.0);
-                                let text_changed =
-                                    theme::text_input(ui, &mut text, "Hello world", field_width)
-                                        .changed();
-                                ui.add_space(4.0);
-                                let enter_changed =
-                                    theme::checkbox(ui, &mut press_enter, "Press Enter after typing")
-                                        .changed();
-                                if text_changed || enter_changed {
-                                    self.set_key_action(
-                                        key_index,
-                                        DeckAction::TypeText { text, press_enter },
-                                    );
-                                }
+                        }
+                        DeckAction::OpenUrl { mut url } => {
+                            field_label(ui, "Website URL");
+                            ui.add_space(4.0);
+                            if theme::text_input(ui, &mut url, "https://...", field_width).changed() {
+                                self.set_key_action(key_index, DeckAction::OpenUrl { url });
                             }
-                            DeckAction::PluginAction { uuid, name, .. } => {
-                                secondary_text(
-                                    ui,
-                                    format!(
-                                        "Preserved Elgato plugin: {name} ({uuid}). Safe across .sdProfile export."
-                                    ),
+                        }
+                        DeckAction::RunCommand { mut program, args } => {
+                            field_label(ui, "App or command path");
+                            ui.add_space(4.0);
+                            if theme::text_input(
+                                ui,
+                                &mut program,
+                                "notepad.exe or /usr/bin/app",
+                                field_width,
+                            )
+                            .changed()
+                            {
+                                self.set_key_action(
+                                    key_index,
+                                    DeckAction::RunCommand { program, args },
                                 );
                             }
-                            _ => {}
+                        }
+                        DeckAction::TypeText {
+                            mut text,
+                            mut press_enter,
+                        } => {
+                            field_label(ui, "Text to type");
+                            ui.add_space(4.0);
+                            let text_changed =
+                                theme::text_input(ui, &mut text, "Hello world", field_width)
+                                    .changed();
+                            ui.add_space(4.0);
+                            let enter_changed =
+                                theme::checkbox(ui, &mut press_enter, "Press Enter after typing")
+                                    .changed();
+                            if text_changed || enter_changed {
+                                self.set_key_action(
+                                    key_index,
+                                    DeckAction::TypeText { text, press_enter },
+                                );
+                            }
+                        }
+                        DeckAction::PluginAction { uuid, name, .. } => {
+                            secondary_text(
+                                ui,
+                                format!(
+                                    "Preserved Elgato plugin: {name} ({uuid}). Safe across .sdProfile export."
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                    let folder_target = match self.selected_key_for_page(key_index).map(|key| key.action) {
+                        Some(DeckAction::SwitchPage { page_index }) => Some(page_index),
+                        Some(DeckAction::OpenFolder { folder_id }) => {
+                            self.page_index_for_folder(folder_id)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target) = folder_target {
+                        ui.add_space(8.0);
+                        if theme::button(ui, "Open Folder →", ButtonKind::Secondary, true).clicked()
+                        {
+                            self.select_deck_page(target);
                         }
                     }
+                }
+                ui.add_space(12.0);
+                if theme::button(ui, "Bind Selected Sound", ButtonKind::Secondary, true).clicked() {
+                    let _ = self.bind_selected_sound_to_key(key_index);
+                }
+                ui.add_space(6.0);
+                if theme::button(ui, "Clear Key", ButtonKind::Ghost, true).clicked() {
+                    let _ = self.clear_key(key_index);
+                }
+                if physical {
                     ui.add_space(12.0);
-                    if theme::button(ui, "Bind Selected Sound", ButtonKind::Secondary, true)
-                        .clicked()
+                    if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true).clicked()
                     {
-                        let _ = self.bind_selected_sound_to_key(key_index);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, "Clear Key", ButtonKind::Ghost, true).clicked() {
-                        let _ = self.clear_key(key_index);
+                        self.save_and_upload_selected_key();
                     }
                 }
             });
@@ -764,87 +797,103 @@ fn action_dropdown(
     ui: &mut egui::Ui,
     active_page: usize,
     current: Option<&DeckAction>,
+    pages: &[String],
 ) -> Option<DeckAction> {
     let selected_text = current
         .map(action_summary)
         .unwrap_or_else(|| "Select action".into());
     let width = (ui.available_width() - 2.0).max(120.0);
-    let presets: [(&str, DeckAction); 18] = [
-        ("Stop All", DeckAction::StopAll),
-        ("Toggle Pause", DeckAction::TogglePause),
-        ("Toggle Mic Mute", DeckAction::ToggleMicMute),
+    let mut presets: Vec<(String, DeckAction)> = vec![
+        ("Stop All".into(), DeckAction::StopAll),
+        ("Toggle Pause".into(), DeckAction::TogglePause),
+        ("Toggle Mic Mute".into(), DeckAction::ToggleMicMute),
         (
-            "Route: Mic + Speakers",
+            "Route: Mic + Speakers".into(),
             DeckAction::SetRouting(RoutingTarget::MicAndSpeakers),
         ),
         (
-            "Route: Mic Only",
+            "Route: Mic Only".into(),
             DeckAction::SetRouting(RoutingTarget::MicOnly),
         ),
         (
-            "Route: Speakers Only",
+            "Route: Speakers Only".into(),
             DeckAction::SetRouting(RoutingTarget::SpeakersOnly),
         ),
-        ("Volume -3 dB", DeckAction::AdjustVolume { delta_db: -3.0 }),
-        ("Volume +3 dB", DeckAction::AdjustVolume { delta_db: 3.0 }),
         (
-            "System: Hotkey / Macro",
+            "Volume -3 dB".into(),
+            DeckAction::AdjustVolume { delta_db: -3.0 },
+        ),
+        (
+            "Volume +3 dB".into(),
+            DeckAction::AdjustVolume { delta_db: 3.0 },
+        ),
+        (
+            "System: Hotkey / Macro".into(),
             DeckAction::SendHotkey {
                 chord: "Ctrl+Shift+M".into(),
             },
         ),
         (
-            "System: Open Website",
+            "System: Open Website".into(),
             DeckAction::OpenUrl {
                 url: "https://github.com/seblov/deckpad".into(),
             },
         ),
         (
-            "System: Open App / Command",
+            "System: Open App / Command".into(),
             DeckAction::RunCommand {
                 program: String::new(),
                 args: Vec::new(),
             },
         ),
         (
-            "System: Type Text",
+            "System: Type Text".into(),
             DeckAction::TypeText {
                 text: String::new(),
                 press_enter: false,
             },
         ),
         (
-            "Media: Play / Pause",
+            "Media: Play / Pause".into(),
             DeckAction::MediaControl(MediaKey::PlayPause),
         ),
         (
-            "Media: Next Track",
+            "Media: Next Track".into(),
             DeckAction::MediaControl(MediaKey::NextTrack),
         ),
         (
-            "Media: Previous Track",
+            "Media: Previous Track".into(),
             DeckAction::MediaControl(MediaKey::PrevTrack),
         ),
-        ("Media: Mute", DeckAction::MediaControl(MediaKey::Mute)),
-        ("Back", DeckAction::NavigateBack),
         (
-            "Next Page",
+            "Media: Mute".into(),
+            DeckAction::MediaControl(MediaKey::Mute),
+        ),
+        ("Back".into(), DeckAction::NavigateBack),
+        (
+            "Next Page".into(),
             DeckAction::SwitchPage {
                 page_index: active_page + 1,
             },
         ),
     ];
+    for (page_index, name) in pages.iter().enumerate() {
+        presets.push((
+            format!("Switch Page / Folder: Page {} · {name}", page_index + 1),
+            DeckAction::SwitchPage { page_index },
+        ));
+    }
     let mut chosen = None;
     egui::ComboBox::from_id_salt("inspector_action")
         .selected_text(selected_text)
         .width(width)
         .show_ui(ui, |ui| {
-            for (label, preset) in presets {
+            for (label, preset) in &presets {
                 if ui
-                    .selectable_label(current == Some(&preset), label)
+                    .selectable_label(current == Some(preset), label)
                     .clicked()
                 {
-                    chosen = Some(preset);
+                    chosen = Some(preset.clone());
                 }
             }
         });
@@ -875,6 +924,7 @@ mod tests {
                 rows: 4,
                 cols: 8,
                 brightness: 100,
+                active_page: 0,
             }],
             false,
         );

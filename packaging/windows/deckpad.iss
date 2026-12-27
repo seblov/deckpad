@@ -34,7 +34,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 WizardStyle=modern
-CloseApplications=yes
+CloseApplications=force
+RestartApplications=no
+UsePreviousAppDir=yes
+UsePreviousGroup=yes
+UsePreviousTasks=yes
 SetupIconFile=..\assets\deckpad.ico
 UninstallDisplayIcon={app}\deckpad-gui.exe
 
@@ -61,6 +65,23 @@ Name: "{autodesktop}\DeckPad"; Filename: "{app}\deckpad-gui.exe"; IconFilename: 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DeckPadDaemon"; ValueData: """{app}\deckpad-daemon.exe"""; Flags: uninsdeletevalue; Tasks: autostartdaemon
 
+[Code]
+procedure StopDeckPadProcesses();
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM deckpad-daemon.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill.exe', '/F /IM deckpad-gui.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopDeckPadProcesses();
+  Result := '';
+end;
+
 [Run]
 Filename: "{app}\deckpad-daemon.exe"; Description: "Start DeckPad daemon"; Flags: nowait runhidden skipifsilent
 Filename: "{app}\deckpad-gui.exe"; Description: "{cm:LaunchProgram,DeckPad}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\deckpad-daemon.exe"; Flags: nowait skipifnotsilent runhidden runasoriginaluser
+Filename: "{app}\deckpad-gui.exe"; Flags: nowait skipifnotsilent runasoriginaluser
