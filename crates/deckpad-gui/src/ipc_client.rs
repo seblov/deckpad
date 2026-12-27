@@ -8,9 +8,9 @@
 use deckpad_core::config::AppConfig;
 use deckpad_core::deck::{DeckKey, DeckProfile};
 use deckpad_core::ipc::{
-    CaptureSource, DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice,
-    IpcRecordingFormat, PhysicalDeckInfo, RecordingStatus, default_ipc_endpoint, read_frame,
-    write_frame,
+    CaptureSource, DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, IpcPluginInfo,
+    IpcPluginKeyState, IpcRecordingFormat, PhysicalDeckInfo, RecordingStatus,
+    default_ipc_endpoint, read_frame, write_frame,
 };
 use deckpad_core::sound::{RoutingTarget, SoundId};
 use std::io::{Read, Write};
@@ -451,6 +451,93 @@ impl IpcClient {
             _ => None,
         }
     }
+
+    pub fn list_plugins(&mut self) -> Option<Vec<IpcPluginInfo>> {
+        match self.request(&DaemonCommand::ListPlugins) {
+            Some(DaemonResponse::Plugins(plugins)) => Some(plugins),
+            _ => None,
+        }
+    }
+
+    pub fn rescan_plugins(&mut self) -> Option<Vec<IpcPluginInfo>> {
+        match self.request(&DaemonCommand::RescanPlugins) {
+            Some(DaemonResponse::Plugins(plugins)) => Some(plugins),
+            _ => None,
+        }
+    }
+
+    pub fn install_plugin(
+        &mut self,
+        source_path: std::path::PathBuf,
+    ) -> Result<IpcPluginInfo, String> {
+        match self.request(&DaemonCommand::InstallPlugin { source_path }) {
+            Some(DaemonResponse::PluginInstalled(info)) => Ok(info),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
+
+    pub fn start_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        match self.request(&DaemonCommand::StartPlugin {
+            plugin_id: plugin_id.to_string(),
+        }) {
+            Some(DaemonResponse::Ok) => Ok(()),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
+
+    pub fn stop_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        match self.request(&DaemonCommand::StopPlugin {
+            plugin_id: plugin_id.to_string(),
+        }) {
+            Some(DaemonResponse::Ok) => Ok(()),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
+
+    pub fn trigger_plugin_action(
+        &mut self,
+        action_uuid: &str,
+        context: &str,
+        settings: serde_json::Value,
+        is_key_up: bool,
+    ) -> Result<(), String> {
+        match self.request(&DaemonCommand::TriggerPluginAction {
+            action_uuid: action_uuid.to_string(),
+            context: context.to_string(),
+            settings,
+            is_key_up,
+        }) {
+            Some(DaemonResponse::Ok) => Ok(()),
+            Some(DaemonResponse::Error(message)) => Err(message),
+            Some(_) => Err("unexpected daemon response".into()),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "daemon not connected".into())),
+        }
+    }
+
+    pub fn get_plugin_key_states(&mut self) -> Option<Vec<IpcPluginKeyState>> {
+        match self.request(&DaemonCommand::GetPluginKeyStates) {
+            Some(DaemonResponse::PluginKeyStates(states)) => Some(states),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -516,6 +603,17 @@ mod tests {
             .is_err());
         assert!(client.stop_recording(None).is_err());
         assert!(client.get_recorder_status().is_none());
+        assert!(client.list_plugins().is_none());
+        assert!(client.rescan_plugins().is_none());
+        assert!(client.install_plugin(std::path::PathBuf::from("test.streamDeckPlugin")).is_err());
+        assert!(client.start_plugin("com.example.test").is_err());
+        assert!(client.stop_plugin("com.example.test").is_err());
+        assert!(
+            client
+                .trigger_plugin_action("com.example.test.act", "ctx", serde_json::json!({}), false)
+                .is_err()
+        );
+        assert!(client.get_plugin_key_states().is_none());
         assert!(!client.is_connected());
     }
 

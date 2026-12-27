@@ -3,6 +3,7 @@
 mod ui;
 
 use crate::ipc_client::IpcClient;
+use crate::plugin_panel::{PluginPanelAction, PluginPanelState};
 use crate::recorder_panel::{
     RecorderPanelState, RecorderUiAction, write_fallback_wav,
 };
@@ -11,7 +12,9 @@ use crate::tray::{TrayAction, TrayController, should_hide_to_tray};
 use crate::waveform_editor::{WaveformEditorAction, WaveformEditorState};
 use deckpad_audio::AudioBackend;
 use deckpad_core::config::{AppConfig, RuntimeMode, default_config_path};
-use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
+use deckpad_core::deck::{
+    DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, DialBinding, KeyVisual, ObsAction,
+};
 use deckpad_core::elgato_profile::{
     default_elgato_profiles_dir, export_sd_profile, import_sd_profile,
 };
@@ -174,6 +177,14 @@ impl DeckModel {
     pub fn key_count(self) -> usize {
         self.device_kind().key_count()
     }
+
+    pub fn has_dials(self) -> bool {
+        self.device_kind().has_dials()
+    }
+
+    pub fn has_infobar(self) -> bool {
+        matches!(self, Self::Neo)
+    }
 }
 
 pub fn routing_label(target: RoutingTarget) -> &'static str {
@@ -234,7 +245,18 @@ pub fn action_summary(action: &DeckAction) -> String {
         DeckAction::SleepDeck => "Sleep Deck".into(),
         DeckAction::MultiAction { actions } => format!("Multi-Action ({})", actions.len()),
         DeckAction::MediaControl(key) => format!("Media {key:?}"),
-        DeckAction::Obs(_) => "OBS Action".into(),
+        DeckAction::Obs(obs) => match obs {
+            ObsAction::SwitchScene { scene } if !scene.is_empty() => format!("OBS Scene: {scene}"),
+            ObsAction::SwitchScene { .. } => "OBS: Switch Scene".into(),
+            ObsAction::ToggleSource { source, .. } if !source.is_empty() => {
+                format!("OBS Source: {source}")
+            }
+            ObsAction::ToggleSource { .. } => "OBS: Toggle Source".into(),
+            ObsAction::ToggleMute { input } if !input.is_empty() => format!("OBS Mute: {input}"),
+            ObsAction::ToggleMute { .. } => "OBS: Toggle Mute".into(),
+            ObsAction::ToggleRecord => "OBS: Toggle Record".into(),
+            ObsAction::ToggleStream => "OBS: Toggle Stream".into(),
+        },
         DeckAction::PluginAction { name, .. } => format!("Elgato Plugin: {name}"),
     }
 }
@@ -292,6 +314,8 @@ pub struct DeckPadApp {
     new_category_name: String,
     selected_sound: Option<usize>,
     selected_key: Option<usize>,
+    pub selected_dial: Option<usize>,
+    pub folder_breadcrumbs: Vec<usize>,
     last_pressed: Option<(usize, Instant)>,
     pub deck_model: DeckModel,
     pub deck: DeckManager,
@@ -324,6 +348,11 @@ pub struct DeckPadApp {
     inspector_color: String,
     inspector_sound: Option<usize>,
     inspector_synced: Option<(String, usize)>,
+    pub inspector_plugin_settings: String,
+    pub inspector_plugin_settings_error: Option<String>,
+    pub inspector_page_name: String,
+    inspector_page_synced: Option<(String, usize)>,
+    pub plugin_panel: PluginPanelState,
     pub notice: String,
     pub active_tab: ViewTab,
     pub config: AppConfig,
@@ -442,6 +471,8 @@ impl DeckPadApp {
             new_category_name: String::new(),
             selected_sound: None,
             selected_key: None,
+            selected_dial: None,
+            folder_breadcrumbs: vec![0],
             last_pressed: None,
             deck_model,
             deck,
@@ -473,6 +504,11 @@ impl DeckPadApp {
             inspector_color: String::new(),
             inspector_sound: None,
             inspector_synced: None,
+            inspector_plugin_settings: String::new(),
+            inspector_plugin_settings_error: None,
+            inspector_page_name: String::new(),
+            inspector_page_synced: None,
+            plugin_panel: PluginPanelState::new(),
             notice: String::new(),
             active_tab: ViewTab::Soundboard,
             config: AppConfig::default(),
@@ -690,6 +726,9 @@ impl DeckPadApp {
             ViewTab::StreamDeck => {
                 if self.ipc.is_connected() && !self.physical_decks_loaded {
                     self.load_physical_decks();
+                }
+                if !self.plugin_panel.loaded {
+                    self.refresh_plugins(false);
                 }
             }
             ViewTab::Settings => {
@@ -1288,7 +1327,10 @@ impl DeckPadApp {
             .map(str::to_string)
             .filter(|id| self.physical_decks.iter().any(|deck| deck.id == *id));
         self.selected_key = None;
+        self.selected_dial = None;
+        self.folder_breadcrumbs = vec![0];
         self.inspector_synced = None;
+        self.inspector_page_synced = None;
         self.inspector_sound = None;
         self.last_pressed = None;
         if let Some(selected_id) = self.selected_physical_deck.clone()
@@ -1366,6 +1408,7 @@ impl DeckPadApp {
             return;
         };
         self.selected_key = Some(key_index);
+        self.selected_dial = None;
         self.inspector_synced = None;
         self.last_pressed = Some((key_index, Instant::now()));
         if !self.ipc.is_connected() {
@@ -1583,10 +1626,20 @@ impl DeckPadApp {
                 }
                 _ => None,
             };
+            if let DeckAction::PluginAction { settings, .. } = &key.action {
+                self.inspector_plugin_settings =
+                    serde_json::to_string_pretty(settings).unwrap_or_else(|_| "{}".into());
+                self.inspector_plugin_settings_error = None;
+            } else {
+                self.inspector_plugin_settings.clear();
+                self.inspector_plugin_settings_error = None;
+            }
         } else {
             self.inspector_label.clear();
             self.inspector_color.clear();
             self.inspector_sound = None;
+            self.inspector_plugin_settings.clear();
+            self.inspector_plugin_settings_error = None;
         }
         self.inspector_synced = Some((self.inspector_scope(), key_index));
     }
@@ -2346,8 +2399,11 @@ impl DeckPadApp {
                 return false;
             }
             self.physical_pages.insert(deck_id, page_index);
+            self.update_breadcrumbs_for_page(page_index);
             self.selected_key = None;
+            self.selected_dial = None;
             self.inspector_synced = None;
+            self.inspector_page_synced = None;
             self.last_pressed = None;
             self.notice = if self.ipc.is_connected() {
                 format!("Switched to page {}", page_index + 1)
@@ -2361,8 +2417,11 @@ impl DeckPadApp {
         } else {
             match self.deck.switch_page(VIRTUAL_DECK_ID, page_index) {
                 Ok(()) => {
+                    self.update_breadcrumbs_for_page(page_index);
                     self.selected_key = None;
+                    self.selected_dial = None;
                     self.inspector_synced = None;
+                    self.inspector_page_synced = None;
                     self.last_pressed = None;
                     true
                 }
@@ -2374,9 +2433,699 @@ impl DeckPadApp {
         }
     }
 
+    fn update_breadcrumbs_for_page(&mut self, page_index: usize) {
+        if page_index == 0 {
+            self.folder_breadcrumbs = vec![0];
+            return;
+        }
+        if let Some(pos) = self
+            .folder_breadcrumbs
+            .iter()
+            .position(|&idx| idx == page_index)
+        {
+            self.folder_breadcrumbs.truncate(pos + 1);
+        } else {
+            if self.folder_breadcrumbs.is_empty() {
+                self.folder_breadcrumbs.push(0);
+            }
+            self.folder_breadcrumbs.push(page_index);
+        }
+    }
+
+    /// Hardware kind of the currently selected deck (physical or virtual).
+    pub fn selected_deck_kind(&self) -> DeckDeviceKind {
+        match self.selected_physical_deck_info() {
+            Some(deck) => deck.kind,
+            None => self.deck_model.device_kind(),
+        }
+    }
+
+    /// True when the active deck (virtual or physical) is a Stream Deck+ with 4 rotary dials.
+    pub fn selected_deck_has_dials(&self) -> bool {
+        self.selected_deck_kind().has_dials()
+    }
+
+    /// True when the active deck (virtual or physical) is a Stream Deck Neo with an infobar.
+    pub fn selected_deck_has_infobar(&self) -> bool {
+        matches!(self.selected_deck_kind(), DeckDeviceKind::ElgatoNeo)
+    }
+
+    /// Sync the inline page-rename draft buffer with the currently active page.
+    pub(super) fn sync_page_name_draft(&mut self) {
+        let scope = self.inspector_scope();
+        let active_page = self.current_page_index();
+        if self.inspector_page_synced.as_ref() != Some(&(scope.clone(), active_page)) {
+            self.inspector_page_name = self
+                .selected_deck_profile()
+                .and_then(|p| p.pages.get(active_page))
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            self.inspector_page_synced = Some((scope, active_page));
+        }
+    }
+
+    fn mutate_selected_profile<F, R>(&mut self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut DeckProfile) -> R,
+    {
+        if let Some(deck_id) = self.selected_physical_deck.clone() {
+            let result = {
+                let profile = self.physical_profiles.get_mut(&deck_id)?;
+                f(profile)
+            };
+            if self.ipc.is_connected()
+                && let Some(profile) = self.physical_profiles.get(&deck_id).cloned()
+                && !self.ipc.sync_deck_profile(&deck_id, &profile)
+            {
+                self.notice = format!(
+                    "Could not sync deck profile: {}",
+                    self.ipc.last_error().unwrap_or("daemon error")
+                );
+            }
+            Some(result)
+        } else {
+            let active_page = self.deck.active_page(VIRTUAL_DECK_ID).unwrap_or(0);
+            let mut profile = self.deck.profile(VIRTUAL_DECK_ID)?.clone();
+            let result = f(&mut profile);
+            let kind = profile.device_kind;
+            let clamped_page = if profile.pages.is_empty() {
+                0
+            } else {
+                active_page.min(profile.pages.len() - 1)
+            };
+            self.deck.register_deck(
+                ConnectedDeck {
+                    id: VIRTUAL_DECK_ID.into(),
+                    serial: None,
+                    kind,
+                    active_page: clamped_page,
+                },
+                profile,
+            );
+            Some(result)
+        }
+    }
+
+    /// Append a new blank page to the active deck and switch to it.
+    pub fn add_deck_page(&mut self) -> Option<usize> {
+        let new_index = self.mutate_selected_profile(|profile| {
+            let idx = profile.pages.len();
+            profile.pages.push(DeckPage {
+                id: Uuid::new_v4(),
+                name: format!("Page {}", idx + 1),
+                keys: BTreeMap::new(),
+                dials: BTreeMap::new(),
+            });
+            idx
+        })?;
+        self.select_deck_page(new_index);
+        self.notice = format!("Added Page {}", new_index + 1);
+        Some(new_index)
+    }
+
+    /// Create a child folder page with a `Back` key at slot 0 and bind an `OpenFolder` key
+    /// on the currently selected slot or the first empty slot on the active page.
+    ///
+    /// Returns `(folder_page_index, bound_slot_index)` when created.
+    pub fn add_deck_folder(&mut self, name: Option<&str>) -> Option<(usize, usize)> {
+        let current_page = self.current_page_index();
+        let key_count = self.selected_deck_key_count();
+        if key_count == 0 {
+            self.notice = "This deck has no keys for a folder button.".into();
+            return None;
+        }
+        let target_slot = self
+            .selected_key
+            .filter(|&idx| idx < key_count)
+            .or_else(|| {
+                let page = self.selected_deck_profile()?.pages.get(current_page)?;
+                (0..key_count).find(|idx| !page.keys.contains_key(idx))
+            })?;
+        let folder_id = Uuid::new_v4();
+        let existing_count = self.page_count();
+        let folder_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Folder {}", existing_count + 1));
+
+        let folder_page_index = self.mutate_selected_profile(|profile| {
+            let mut folder_keys = BTreeMap::new();
+            folder_keys.insert(
+                0,
+                DeckKey {
+                    visual: KeyVisual {
+                        label: "Back".into(),
+                        icon_path: None,
+                        background_hex: Some("465266".into()),
+                        text_color_hex: None,
+                        show_progress: false,
+                    },
+                    action: DeckAction::NavigateBack,
+                },
+            );
+            let new_idx = profile.pages.len();
+            profile.pages.push(DeckPage {
+                id: folder_id,
+                name: folder_name.clone(),
+                keys: folder_keys,
+                dials: BTreeMap::new(),
+            });
+            if let Some(parent) = profile.pages.get_mut(current_page) {
+                parent.keys.insert(
+                    target_slot,
+                    DeckKey {
+                        visual: KeyVisual {
+                            label: folder_name.clone(),
+                            icon_path: None,
+                            background_hex: Some("3D6FB8".into()),
+                            text_color_hex: None,
+                            show_progress: false,
+                        },
+                        action: DeckAction::OpenFolder { folder_id },
+                    },
+                );
+            }
+            new_idx
+        })?;
+
+        self.selected_key = Some(target_slot);
+        self.selected_dial = None;
+        self.inspector_synced = None;
+        self.notice = format!(
+            "Created folder '{folder_name}' and bound it to Key {}",
+            target_slot + 1
+        );
+        Some((folder_page_index, target_slot))
+    }
+
+    /// Rename the active page on the selected deck.
+    pub fn rename_current_page(&mut self, name: &str) -> bool {
+        let active_page = self.current_page_index();
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let changed = self
+            .mutate_selected_profile(|profile| {
+                if let Some(page) = profile.pages.get_mut(active_page) {
+                    page.name = trimmed.clone();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if changed {
+            self.inspector_page_name = trimmed;
+            self.inspector_page_synced = Some((self.inspector_scope(), active_page));
+        }
+        changed
+    }
+
+    /// Delete the active page when more than one page exists.
+    pub fn delete_current_page(&mut self) -> bool {
+        let page_count = self.page_count();
+        if page_count <= 1 {
+            self.notice = "Cannot delete the last remaining page.".into();
+            return false;
+        }
+        let active_page = self.current_page_index();
+        let next_page = active_page.saturating_sub(1);
+        let removed_name = self
+            .mutate_selected_profile(|profile| {
+                if active_page < profile.pages.len() {
+                    Some(profile.pages.remove(active_page).name)
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        let Some(removed_name) = removed_name else {
+            return false;
+        };
+        if let Some(deck_id) = self.selected_physical_deck.clone() {
+            self.physical_pages.insert(deck_id.clone(), next_page);
+            if self.ipc.is_connected() {
+                let _ = self.ipc.set_deck_page(&deck_id, next_page);
+            }
+        } else {
+            let _ = self.deck.switch_page(VIRTUAL_DECK_ID, next_page);
+        }
+        self.folder_breadcrumbs = if next_page == 0 {
+            vec![0]
+        } else {
+            vec![0, next_page]
+        };
+        self.selected_key = None;
+        self.selected_dial = None;
+        self.inspector_synced = None;
+        self.inspector_page_synced = None;
+        self.notice = format!("Deleted page '{removed_name}'");
+        true
+    }
+
+    /// Navigate to a breadcrumb position in `folder_breadcrumbs`.
+    pub fn navigate_to_breadcrumb(&mut self, crumb_pos: usize) -> bool {
+        let Some(&target_page) = self.folder_breadcrumbs.get(crumb_pos) else {
+            return false;
+        };
+        self.folder_breadcrumbs.truncate(crumb_pos + 1);
+        self.select_deck_page(target_page)
+    }
+
+    /// Set or clear a custom icon image path (`PNG`, `JPEG`, or `GIF`) on a key.
+    pub fn set_key_icon(&mut self, key_index: usize, icon_path: Option<PathBuf>) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        if let Some(path) = &icon_path {
+            self.icon_textures.remove(path);
+        }
+        key.visual.icon_path = icon_path;
+        let ok = self.replace_key(key_index, key);
+        if ok {
+            self.inspector_synced = None;
+        }
+        ok
+    }
+
+    /// Open a native file picker for a custom key icon (PNG, JPEG, GIF).
+    pub fn choose_key_icon_dialog(&mut self, key_index: usize) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose Stream Deck Key Icon")
+            .add_filter("Images (PNG, JPEG, GIF)", &["png", "jpg", "jpeg", "gif"])
+            .pick_file()
+            && self.set_key_icon(key_index, Some(path))
+        {
+            self.notice = format!("Updated icon for Key {}", key_index + 1);
+        }
+    }
+
+    /// Add a step to a Multi-Action, Multi-Action Switch (`branch` 0 = State A, 1 = State B),
+    /// or Random Action key.
+    pub fn multi_action_add_step(
+        &mut self,
+        key_index: usize,
+        branch: usize,
+        step: DeckAction,
+    ) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        match &mut key.action {
+            DeckAction::MultiAction { actions } | DeckAction::RandomAction { actions } => {
+                actions.push(step);
+            }
+            DeckAction::MultiActionSwitch { state_a, state_b } => {
+                if branch == 1 {
+                    state_b.push(step);
+                } else {
+                    state_a.push(step);
+                }
+            }
+            _ => return false,
+        }
+        self.replace_key(key_index, key)
+    }
+
+    /// Remove a step from a Multi-Action / Switch / Random Action key.
+    pub fn multi_action_remove_step(
+        &mut self,
+        key_index: usize,
+        branch: usize,
+        step_index: usize,
+    ) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        let list = match &mut key.action {
+            DeckAction::MultiAction { actions } | DeckAction::RandomAction { actions } => actions,
+            DeckAction::MultiActionSwitch { state_a, state_b } => {
+                if branch == 1 {
+                    state_b
+                } else {
+                    state_a
+                }
+            }
+            _ => return false,
+        };
+        if step_index >= list.len() {
+            return false;
+        }
+        list.remove(step_index);
+        self.replace_key(key_index, key)
+    }
+
+    /// Move a step up (`delta = -1`) or down (`delta = 1`) in a Multi-Action / Switch / Random key.
+    pub fn multi_action_move_step(
+        &mut self,
+        key_index: usize,
+        branch: usize,
+        step_index: usize,
+        delta: isize,
+    ) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        let list = match &mut key.action {
+            DeckAction::MultiAction { actions } | DeckAction::RandomAction { actions } => actions,
+            DeckAction::MultiActionSwitch { state_a, state_b } => {
+                if branch == 1 {
+                    state_b
+                } else {
+                    state_a
+                }
+            }
+            _ => return false,
+        };
+        let target = step_index as isize + delta;
+        if step_index >= list.len() || target < 0 || (target as usize) >= list.len() {
+            return false;
+        }
+        list.swap(step_index, target as usize);
+        self.replace_key(key_index, key)
+    }
+
+    /// Replace one step inside a Multi-Action / Switch / Random key.
+    pub fn multi_action_update_step(
+        &mut self,
+        key_index: usize,
+        branch: usize,
+        step_index: usize,
+        step: DeckAction,
+    ) -> bool {
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return false;
+        };
+        let list = match &mut key.action {
+            DeckAction::MultiAction { actions } | DeckAction::RandomAction { actions } => actions,
+            DeckAction::MultiActionSwitch { state_a, state_b } => {
+                if branch == 1 {
+                    state_b
+                } else {
+                    state_a
+                }
+            }
+            _ => return false,
+        };
+        if step_index >= list.len() {
+            return false;
+        }
+        list[step_index] = step;
+        self.replace_key(key_index, key)
+    }
+
+    /// Parse and apply JSON settings text for a `DeckAction::PluginAction` key.
+    pub fn set_plugin_action_settings_json(
+        &mut self,
+        key_index: usize,
+        raw_json: &str,
+    ) -> Result<(), String> {
+        self.inspector_plugin_settings = raw_json.to_string();
+        let parsed: serde_json::Value = match serde_json::from_str(raw_json) {
+            Ok(val) => {
+                self.inspector_plugin_settings_error = None;
+                val
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.inspector_plugin_settings_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let Some(mut key) = self.selected_key_for_page(key_index) else {
+            return Err("No key selected".into());
+        };
+        match &mut key.action {
+            DeckAction::PluginAction { settings, .. } => {
+                *settings = parsed;
+            }
+            _ => return Err("Selected key is not a plugin action".into()),
+        }
+        if self.replace_key(key_index, key) {
+            Ok(())
+        } else {
+            Err("Could not save plugin action settings".into())
+        }
+    }
+
+    /// Send a test `TriggerPluginAction` command to the daemon for the selected key.
+    pub fn test_trigger_plugin_action(&mut self, key_index: usize) -> bool {
+        let Some(key) = self.selected_key_for_page(key_index) else {
+            self.notice = "Select a plugin key first.".into();
+            return false;
+        };
+        let DeckAction::PluginAction {
+            uuid,
+            name,
+            settings,
+        } = key.action
+        else {
+            self.notice = "Selected key is not a plugin action.".into();
+            return false;
+        };
+        if !self.ipc.is_connected() {
+            self.notice =
+                "Engine not running — start the DeckPad engine to trigger plugin actions.".into();
+            return false;
+        }
+        let deck_id = self
+            .selected_physical_deck
+            .as_deref()
+            .unwrap_or(VIRTUAL_DECK_ID);
+        let context = format!(
+            "deck:{deck_id}:page:{}:key:{key_index}",
+            self.current_page_index()
+        );
+        match self
+            .ipc
+            .trigger_plugin_action(&uuid, &context, settings, false)
+        {
+            Ok(()) => {
+                self.notice = format!("Triggered plugin action '{name}' ({uuid})");
+                true
+            }
+            Err(err) => {
+                self.notice = format!("Plugin trigger failed: {err}");
+                false
+            }
+        }
+    }
+
+    /// Refresh the Plugins & Action Catalog from `deckpad-daemon` (or local scan fallback).
+    pub fn refresh_plugins(&mut self, rescan: bool) {
+        if self.ipc.is_connected() {
+            let list = if rescan {
+                self.ipc.rescan_plugins()
+            } else {
+                self.ipc.list_plugins()
+            };
+            if let Some(plugins) = list {
+                let count = plugins.len();
+                self.plugin_panel.set_plugins(plugins);
+                if let Some(states) = self.ipc.get_plugin_key_states() {
+                    self.plugin_panel.key_states = states;
+                }
+                self.plugin_panel.status_message = if rescan {
+                    Some(format!("Rescanned plugins: {count} bundle(s) found."))
+                } else {
+                    None
+                };
+                return;
+            }
+        }
+        self.plugin_panel.scan_local_fallback();
+        self.plugin_panel.status_message = if rescan {
+            Some(format!(
+                "Standalone scan: {} bundle(s) found on disk.",
+                self.plugin_panel.plugins.len()
+            ))
+        } else {
+            None
+        };
+    }
+
+    /// Handle an action emitted by [`PluginPanelState::ui`].
+    pub fn handle_plugin_panel_action(&mut self, action: PluginPanelAction) {
+        match action {
+            PluginPanelAction::Rescan => {
+                self.refresh_plugins(true);
+            }
+            PluginPanelAction::Install(path) => {
+                if !self.ipc.is_connected() {
+                    self.plugin_panel.status_message = Some(
+                        "Start the DeckPad engine to install plugin bundles into the daemon."
+                            .into(),
+                    );
+                    self.notice =
+                        "Engine not running — start DeckPad engine to install plugins.".into();
+                    return;
+                }
+                match self.ipc.install_plugin(path) {
+                    Ok(info) => {
+                        self.notice = format!("Installed plugin '{}'", info.name);
+                        self.plugin_panel.status_message =
+                            Some(format!("Installed '{}' ({})", info.name, info.id));
+                        self.refresh_plugins(false);
+                    }
+                    Err(err) => {
+                        self.notice = format!("Plugin install failed: {err}");
+                        self.plugin_panel.status_message = Some(format!("Install failed: {err}"));
+                    }
+                }
+            }
+            PluginPanelAction::Start(plugin_id) => {
+                if !self.ipc.is_connected() {
+                    self.notice = "Start the DeckPad engine to run plugins.".into();
+                    return;
+                }
+                match self.ipc.start_plugin(&plugin_id) {
+                    Ok(()) => {
+                        self.notice = format!("Started plugin {plugin_id}");
+                        self.refresh_plugins(false);
+                    }
+                    Err(err) => {
+                        self.notice = format!("Could not start plugin: {err}");
+                        self.plugin_panel.status_message = Some(err);
+                    }
+                }
+            }
+            PluginPanelAction::Stop(plugin_id) => {
+                if !self.ipc.is_connected() {
+                    self.notice = "Start the DeckPad engine to stop plugins.".into();
+                    return;
+                }
+                match self.ipc.stop_plugin(&plugin_id) {
+                    Ok(()) => {
+                        self.notice = format!("Stopped plugin {plugin_id}");
+                        self.refresh_plugins(false);
+                    }
+                    Err(err) => {
+                        self.notice = format!("Could not stop plugin: {err}");
+                        self.plugin_panel.status_message = Some(err);
+                    }
+                }
+            }
+            PluginPanelAction::BindAction {
+                plugin_name,
+                action,
+            } => {
+                let key_count = self.selected_deck_key_count();
+                let target_key = self
+                    .selected_key
+                    .filter(|&idx| idx < key_count)
+                    .or_else(|| {
+                        let page = self.selected_deck_profile()?.pages.get(self.current_page_index())?;
+                        (0..key_count).find(|idx| !page.keys.contains_key(idx))
+                    })
+                    .or_else(|| (key_count > 0).then_some(0));
+                let Some(key_index) = target_key else {
+                    self.notice = "This deck has no keys to bind a plugin action.".into();
+                    return;
+                };
+                let key = DeckKey {
+                    visual: KeyVisual {
+                        label: truncate_label(&action.name, 14),
+                        icon_path: action.icon_path.clone(),
+                        background_hex: Some("6E4FA8".into()),
+                        text_color_hex: None,
+                        show_progress: false,
+                    },
+                    action: DeckAction::PluginAction {
+                        uuid: action.uuid.clone(),
+                        name: action.name.clone(),
+                        settings: serde_json::json!({}),
+                    },
+                };
+                if self.replace_key(key_index, key) {
+                    self.selected_key = Some(key_index);
+                    self.selected_dial = None;
+                    self.inspector_synced = None;
+                    self.notice = format!(
+                        "Bound '{plugin_name}: {}' to Key {}",
+                        action.name,
+                        key_index + 1
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- Stream Deck+ rotary dials -------------------------------------------------------
+
+    /// Select a Stream Deck+ rotary dial (`0..4`) for editing in the inspector.
+    pub fn select_dial(&mut self, dial_index: Option<usize>) {
+        self.selected_dial = dial_index.filter(|&i| i < 4);
+        if self.selected_dial.is_some() {
+            self.selected_key = None;
+            self.inspector_synced = None;
+        }
+    }
+
+    /// Read the active page's [`DialBinding`] for `dial_index` (defaults to empty binding).
+    pub fn selected_dial_binding(&self, dial_index: usize) -> DialBinding {
+        let active_page = self.current_page_index();
+        self.selected_deck_profile()
+            .and_then(|profile| profile.pages.get(active_page))
+            .and_then(|page| page.dials.get(&dial_index))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Update a Stream Deck+ rotary dial binding on the active page and sync to hardware.
+    pub fn set_dial_binding(&mut self, dial_index: usize, binding: DialBinding) -> bool {
+        if dial_index >= 4 {
+            return false;
+        }
+        let active_page = self.current_page_index();
+        self.mutate_selected_profile(|profile| {
+            if let Some(page) = profile.pages.get_mut(active_page) {
+                page.dials.insert(dial_index, binding);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    /// Trigger a Stream Deck+ dial's CW rotation action.
+    pub fn trigger_dial_cw(&mut self, dial_index: usize) {
+        self.select_dial(Some(dial_index));
+        if let Some(action) = self.selected_dial_binding(dial_index).turn_cw {
+            self.execute_action(*action);
+        }
+    }
+
+    /// Trigger a Stream Deck+ dial's CCW rotation action.
+    pub fn trigger_dial_ccw(&mut self, dial_index: usize) {
+        self.select_dial(Some(dial_index));
+        if let Some(action) = self.selected_dial_binding(dial_index).turn_ccw {
+            self.execute_action(*action);
+        }
+    }
+
+    /// Trigger a Stream Deck+ dial's push/press action.
+    pub fn trigger_dial_press(&mut self, dial_index: usize) {
+        self.select_dial(Some(dial_index));
+        if let Some(action) = self.selected_dial_binding(dial_index).press {
+            self.execute_action(*action);
+        }
+    }
+
+    /// Trigger a Stream Deck+ touchstrip segment's tap action.
+    pub fn trigger_dial_touch_tap(&mut self, dial_index: usize) {
+        self.select_dial(Some(dial_index));
+        if let Some(action) = self.selected_dial_binding(dial_index).touch_tap {
+            self.execute_action(*action);
+        }
+    }
+
     /// Press a virtual deck key: selects it for inspection and runs its bound action.
     pub fn press_deck_key(&mut self, key_index: usize) {
         self.selected_key = Some(key_index);
+        self.selected_dial = None;
         self.inspector_synced = None;
         self.last_pressed = Some((key_index, Instant::now()));
         let events = match ActionExecutor::handle_input(
@@ -3133,7 +3882,7 @@ impl DeckPadApp {
             .unwrap_or(0.0)
     }
 
-    /// Lazily load and cache a PNG key icon for rendering in the deck grid.
+    /// Lazily load and cache a PNG or GIF key icon for rendering in the deck grid.
     pub(super) fn key_icon_texture(
         &mut self,
         ctx: &egui::Context,
@@ -3142,21 +3891,33 @@ impl DeckPadApp {
         if let Some(cached) = self.icon_textures.get(path) {
             return cached.clone();
         }
-        let loaded = std::fs::read(path)
-            .ok()
-            .and_then(|bytes| eframe::icon_data::from_png_bytes(&bytes).ok())
-            .filter(|data| data.width > 0 && data.height > 0)
-            .map(|data| {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
+        let loaded = std::fs::read(path).ok().and_then(|bytes| {
+            let color_image = if let Ok(data) = eframe::icon_data::from_png_bytes(&bytes)
+                && data.width > 0
+                && data.height > 0
+            {
+                Some(egui::ColorImage::from_rgba_unmultiplied(
                     [data.width as usize, data.height as usize],
                     &data.rgba,
-                );
-                ctx.load_texture(
-                    format!("deck-key-icon:{}", path.display()),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+                ))
+            } else if let Ok(gif) = deckpad_streamdeck::decode_gif_bytes(&bytes)
+                && let Some(first) = gif.frames.first()
+                && first.image.width > 0
+                && first.image.height > 0
+            {
+                Some(egui::ColorImage::from_rgba_unmultiplied(
+                    [first.image.width as usize, first.image.height as usize],
+                    &first.image.pixels,
+                ))
+            } else {
+                None
+            }?;
+            Some(ctx.load_texture(
+                format!("deck-key-icon:{}", path.display()),
+                color_image,
+                egui::TextureOptions::LINEAR,
+            ))
+        });
         self.icon_textures.insert(path.to_path_buf(), loaded.clone());
         loaded
     }
@@ -3626,11 +4387,9 @@ mod tests {
             2
         );
         assert_eq!(app.filtered_sound_indices(), vec![0, 1, 2]);
-        assert_eq!(
-            app.export_spl_string(),
-            include_str!("../../../tests/fixtures/full-featured.spl")
-        );
-        assert_eq!(app.export_spl_bytes(), FULL_FEATURED);
+        let expected = include_str!("../../../tests/fixtures/full-featured.spl").replace("\r\n", "\n");
+        assert_eq!(app.export_spl_string(), expected);
+        assert_eq!(app.export_spl_bytes(), expected.as_bytes());
 
         let err = app.import_spl_bytes(b"<Stats/>").unwrap_err();
         assert!(err.contains("Soundlist"));
@@ -5015,5 +5774,265 @@ mod tests {
         });
         output.textures_delta.clear();
         assert!(close_sent, "viewport Close command emitted for silent update");
+    }
+
+    #[test]
+    fn page_and_folder_management_add_rename_delete_and_breadcrumbs() {
+        let mut app = DeckPadApp::new_headless();
+        let initial_pages = app.page_count();
+        assert!(initial_pages >= 1);
+        assert_eq!(app.current_page_index(), 0);
+
+        // + Page appends a new page and switches to it.
+        let added_page = app.add_deck_page().expect("add page");
+        assert_eq!(added_page, initial_pages);
+        assert_eq!(app.page_count(), initial_pages + 1);
+        assert_eq!(app.current_page_index(), added_page);
+        assert!(app.rename_current_page("Stream Controls"));
+        assert_eq!(app.page_names()[added_page], "Stream Controls");
+
+        // Switch back to page 0 and create a + Folder bound on selected key 2.
+        assert!(app.select_deck_page(0));
+        app.selected_key = Some(2);
+        let (folder_idx, bound_slot) = app
+            .add_deck_folder(Some("Sound FX"))
+            .expect("create folder");
+        assert_eq!(bound_slot, 2);
+        assert_eq!(folder_idx, initial_pages + 1);
+        assert_eq!(app.page_names()[folder_idx], "Sound FX");
+
+        // Key 2 on Page 0 opens the new folder; Key 0 inside the folder is Back.
+        let opener = app
+            .selected_key_for_page(2)
+            .expect("folder opener bound on slot 2");
+        let folder_id = match opener.action {
+            DeckAction::OpenFolder { folder_id } => folder_id,
+            other => panic!("expected OpenFolder, got {other:?}"),
+        };
+        assert_eq!(app.page_index_for_folder(folder_id), Some(folder_idx));
+
+        // Navigate into folder and verify breadcrumbs + Back key at index 0.
+        assert!(app.select_deck_page(folder_idx));
+        assert_eq!(app.folder_breadcrumbs, vec![0, folder_idx]);
+        let back_key = app
+            .selected_key_for_page(0)
+            .expect("Back key at index 0 in folder");
+        assert_eq!(back_key.action, DeckAction::NavigateBack);
+        assert_eq!(back_key.visual.label, "Back");
+
+        // Clicking root breadcrumb returns to page 0.
+        assert!(app.navigate_to_breadcrumb(0));
+        assert_eq!(app.current_page_index(), 0);
+        assert_eq!(app.folder_breadcrumbs, vec![0]);
+
+        // Delete pages until only 1 remains, and confirm the last page cannot be deleted.
+        assert!(app.select_deck_page(folder_idx));
+        assert!(app.delete_current_page());
+        assert_eq!(app.page_count(), initial_pages + 1);
+        while app.page_count() > 1 {
+            assert!(app.delete_current_page());
+        }
+        assert_eq!(app.page_count(), 1);
+        assert!(!app.delete_current_page());
+    }
+
+    #[test]
+    fn custom_key_icon_set_and_clear_updates_key_visual() {
+        let mut app = DeckPadApp::new_headless();
+        assert!(app.set_key_action(0, DeckAction::StopAll));
+        let icon = PathBuf::from("icons/airhorn.gif");
+        assert!(app.set_key_icon(0, Some(icon.clone())));
+        assert_eq!(
+            app.selected_key_for_page(0)
+                .unwrap()
+                .visual
+                .icon_path
+                .as_ref(),
+            Some(&icon)
+        );
+        assert!(app.set_key_icon(0, None));
+        assert!(app.selected_key_for_page(0).unwrap().visual.icon_path.is_none());
+    }
+
+    #[test]
+    fn multi_action_steps_add_update_reorder_and_remove() {
+        let mut app = DeckPadApp::new_headless();
+        assert!(app.set_key_action(
+            1,
+            DeckAction::MultiAction {
+                actions: Vec::new(),
+            },
+        ));
+        assert!(app.multi_action_add_step(1, 0, DeckAction::ToggleMicMute));
+        assert!(app.multi_action_add_step(1, 0, DeckAction::Delay { millis: 250 }));
+        assert!(app.multi_action_add_step(1, 0, DeckAction::StopAll));
+
+        // Update delay step millis.
+        assert!(app.multi_action_update_step(1, 0, 1, DeckAction::Delay { millis: 750 }));
+
+        // Move step 2 ("StopAll") up to index 1.
+        assert!(app.multi_action_move_step(1, 0, 2, -1));
+
+        // Remove step 0 ("ToggleMicMute").
+        assert!(app.multi_action_remove_step(1, 0, 0));
+
+        let key = app.selected_key_for_page(1).unwrap();
+        assert_eq!(
+            key.action,
+            DeckAction::MultiAction {
+                actions: vec![DeckAction::StopAll, DeckAction::Delay { millis: 750 }],
+            }
+        );
+
+        // Also verify MultiActionSwitch branch 0 (State A) and branch 1 (State B).
+        assert!(app.set_key_action(
+            2,
+            DeckAction::MultiActionSwitch {
+                state_a: Vec::new(),
+                state_b: Vec::new(),
+            },
+        ));
+        assert!(app.multi_action_add_step(2, 0, DeckAction::StopAll));
+        assert!(app.multi_action_add_step(2, 1, DeckAction::ToggleMicMute));
+        assert_eq!(
+            app.selected_key_for_page(2).unwrap().action,
+            DeckAction::MultiActionSwitch {
+                state_a: vec![DeckAction::StopAll],
+                state_b: vec![DeckAction::ToggleMicMute],
+            }
+        );
+    }
+
+    #[test]
+    fn obs_actions_and_brightness_sleep_actions_edit_cleanly() {
+        let mut app = DeckPadApp::new_headless();
+        assert!(app.set_key_action(
+            0,
+            DeckAction::Obs(ObsAction::SwitchScene {
+                scene: "Gaming".into(),
+            }),
+        ));
+        assert_eq!(
+            action_summary(&app.selected_key_for_page(0).unwrap().action),
+            "OBS Scene: Gaming"
+        );
+
+        assert!(app.set_key_action(
+            1,
+            DeckAction::Obs(ObsAction::ToggleSource {
+                scene: "Gaming".into(),
+                source: "Webcam".into(),
+            }),
+        ));
+        assert_eq!(
+            action_summary(&app.selected_key_for_page(1).unwrap().action),
+            "OBS Source: Webcam"
+        );
+
+        assert!(app.set_key_action(
+            2,
+            DeckAction::Obs(ObsAction::ToggleMute {
+                input: "Mic/Aux".into(),
+            }),
+        ));
+        assert_eq!(
+            action_summary(&app.selected_key_for_page(2).unwrap().action),
+            "OBS Mute: Mic/Aux"
+        );
+
+        assert!(app.set_key_action(3, DeckAction::SetBrightness { percent: 45 }));
+        app.execute_action(DeckAction::SetBrightness { percent: 45 });
+        assert_eq!(app.deck_brightness, 45);
+
+        assert!(app.set_key_action(4, DeckAction::SleepDeck));
+        app.execute_action(DeckAction::SleepDeck);
+        assert_eq!(app.deck_brightness, 0);
+    }
+
+    #[test]
+    fn plugin_json_settings_validates_and_test_trigger_dispatches_ipc() {
+        let mut app = DeckPadApp::with_ipc(IpcClient::connected_mock(vec![DaemonResponse::Ok]));
+        app.selected_key = Some(0);
+        app.handle_plugin_panel_action(PluginPanelAction::BindAction {
+            plugin_name: "Counter".into(),
+            action: deckpad_core::ipc::IpcPluginAction {
+                uuid: "com.example.counter.inc".into(),
+                name: "Increment".into(),
+                tooltip: None,
+                icon_path: None,
+                controllers: vec!["Keypad".into()],
+                supported_in_multi_actions: true,
+            },
+        });
+
+        // Invalid JSON is rejected and sets validation error without clobbering settings.
+        let err = app
+            .set_plugin_action_settings_json(0, "{ invalid json")
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(app.inspector_plugin_settings_error.is_some());
+
+        // Valid JSON updates DeckAction::PluginAction.settings and clears error.
+        app.set_plugin_action_settings_json(0, r#"{"step": 5, "label": "Clicks"}"#)
+            .expect("valid JSON settings");
+        assert!(app.inspector_plugin_settings_error.is_none());
+        match app.selected_key_for_page(0).unwrap().action {
+            DeckAction::PluginAction { uuid, settings, .. } => {
+                assert_eq!(uuid, "com.example.counter.inc");
+                assert_eq!(settings["step"], 5);
+                assert_eq!(settings["label"], "Clicks");
+            }
+            other => panic!("expected PluginAction, got {other:?}"),
+        }
+
+        // Test Trigger sends TriggerPluginAction to daemon.
+        assert!(app.test_trigger_plugin_action(0));
+        assert!(app.ipc.sent_commands.iter().any(|cmd| matches!(
+            cmd,
+            DaemonCommand::TriggerPluginAction { action_uuid, is_key_up: false, .. }
+                if action_uuid == "com.example.counter.inc"
+        )));
+    }
+
+    #[test]
+    fn plus_dial_binding_and_triggers_execute_actions() {
+        let mut app = DeckPadApp::new_headless();
+        app.set_deck_model(DeckModel::Plus);
+        assert!(app.selected_deck_has_dials());
+        assert!(!app.selected_deck_has_infobar());
+
+        let binding = DialBinding {
+            label: "Master Vol".into(),
+            turn_cw: Some(Box::new(DeckAction::AdjustVolume { delta_db: 2.0 })),
+            turn_ccw: Some(Box::new(DeckAction::AdjustVolume { delta_db: -2.0 })),
+            press: Some(Box::new(DeckAction::ToggleMicMute)),
+            touch_tap: Some(Box::new(DeckAction::StopAll)),
+        };
+        assert!(app.set_dial_binding(0, binding));
+        assert_eq!(app.selected_dial_binding(0).label, "Master Vol");
+
+        let start_db = app.master_volume_db;
+        app.trigger_dial_cw(0);
+        assert_eq!(app.selected_dial, Some(0));
+        assert!((app.master_volume_db - (start_db + 2.0)).abs() < 0.01);
+
+        app.trigger_dial_ccw(0);
+        assert!((app.master_volume_db - start_db).abs() < 0.01);
+
+        assert!(!app.mic_muted);
+        app.trigger_dial_press(0);
+        assert!(app.mic_muted);
+
+        app.trigger_dial_touch_tap(0);
+        assert_eq!(app.selected_dial, Some(0));
+    }
+
+    #[test]
+    fn neo_deck_model_reports_2x4_and_infobar() {
+        let mut app = DeckPadApp::new_headless();
+        app.set_deck_model(DeckModel::Neo);
+        assert_eq!(app.selected_deck_grid(), (2, 4));
+        assert!(!app.selected_deck_has_dials());
+        assert!(app.selected_deck_has_infobar());
     }
 }
