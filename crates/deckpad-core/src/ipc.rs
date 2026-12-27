@@ -7,6 +7,7 @@ use crate::sound::{RoutingTarget, SoundId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use thiserror::Error;
 
 /// Maximum accepted JSON payload size for one IPC frame (4 MiB).
@@ -186,6 +187,59 @@ pub enum DaemonCommand {
         page_index: usize,
         key_index: u8,
     },
+    /// Start audio recording from microphone, speakers loopback, or both.
+    StartRecording {
+        source: IpcRecordingSource,
+        #[serde(default)]
+        format: Option<IpcRecordingFormat>,
+    },
+    /// Stop the active audio recording, optionally saving to disk and importing into the library.
+    StopRecording {
+        #[serde(default)]
+        output_path: Option<PathBuf>,
+        #[serde(default)]
+        format: Option<IpcRecordingFormat>,
+        #[serde(default)]
+        import_to_library: bool,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Query live recording state, peak meter, and elapsed duration in milliseconds.
+    GetRecordingStatus,
+}
+
+/// Recording capture source exposed over IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcRecordingSource {
+    Microphone,
+    Speakers,
+    Both,
+}
+
+/// Output encoding format for saved recordings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcRecordingFormat {
+    #[default]
+    Wav,
+    Flac,
+}
+
+/// Live recording state and metering snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordingStatus {
+    pub is_recording: bool,
+    pub source: Option<IpcRecordingSource>,
+    /// Live peak amplitude in `0.0..=1.0`.
+    pub peak_linear: f32,
+    /// Live peak amplitude in dBFS.
+    pub peak_db: f32,
+    /// Elapsed recorded duration in milliseconds.
+    pub position_ms: u64,
+    /// Path to the most recently saved recording, if any.
+    #[serde(default)]
+    pub last_recorded_path: Option<PathBuf>,
 }
 
 /// One audio endpoint exposed for input/output device selection.
@@ -227,6 +281,12 @@ pub enum DaemonResponse {
     DeckProfile {
         profile: Option<DeckProfile>,
         active_page: usize,
+    },
+    RecordingStatus(RecordingStatus),
+    RecordingStopped {
+        path: Option<PathBuf>,
+        duration_ms: u64,
+        sound_id: Option<SoundId>,
     },
     Error(String),
 }
@@ -464,6 +524,17 @@ mod tests {
                     action: crate::deck::DeckAction::StopAll,
                 },
             },
+            DaemonCommand::StartRecording {
+                source: IpcRecordingSource::Both,
+                format: Some(IpcRecordingFormat::Flac),
+            },
+            DaemonCommand::StopRecording {
+                output_path: Some(PathBuf::from("/tmp/clip.wav")),
+                format: Some(IpcRecordingFormat::Wav),
+                import_to_library: true,
+                title: Some("My Clip".to_string()),
+            },
+            DaemonCommand::GetRecordingStatus,
         ];
 
         for cmd in commands {
@@ -517,6 +588,19 @@ mod tests {
             DaemonResponse::DeckProfile {
                 profile: None,
                 active_page: 0,
+            },
+            DaemonResponse::RecordingStatus(RecordingStatus {
+                is_recording: true,
+                source: Some(IpcRecordingSource::Microphone),
+                peak_linear: 0.625,
+                peak_db: -4.08,
+                position_ms: 1250,
+                last_recorded_path: Some(PathBuf::from("/tmp/prev.wav")),
+            }),
+            DaemonResponse::RecordingStopped {
+                path: Some(PathBuf::from("/tmp/clip.flac")),
+                duration_ms: 2500,
+                sound_id: Some(SoundId::new()),
             },
         ];
 

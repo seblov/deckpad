@@ -118,6 +118,12 @@ fn main() -> Result<()> {
     state.backend_name = audio.name().to_string();
     state.config_path = config_path;
     state.library_path = SoundLibrary::default_library_path();
+    state.recordings_dir = state
+        .library_path
+        .as_deref()
+        .and_then(|path| path.parent())
+        .map(|dir| dir.join("recordings"));
+    state.recorder_use_hardware = true;
 
     // Install the platform PTT driver (inert unless a PTT key is configured).
     if is_platform_ptt_supported() {

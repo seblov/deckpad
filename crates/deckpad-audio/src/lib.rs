@@ -11,6 +11,7 @@ pub mod linux_pipewire;
 pub mod loudness;
 pub mod pipewire_graph;
 pub mod playback;
+pub mod recorder;
 
 pub use apo_sink::{
     DEFAULT_APO_RING_DURATION_MS, FallbackMicSink, MicControlState, MicInjectionMode,
@@ -48,4 +49,8 @@ pub use loudness::{
 pub use playback::{
     PlaybackConfig, PlaybackEngine, PlaybackError, PlaybackStatus, SoundClip, ptt_delay_ms_for_routing,
     routes_mic, routes_speakers,
+};
+pub use recorder::{
+    AudioRecorder, RecordedClip, RecorderConfig, RecorderError, RecordingFormat, RecordingSource,
+    encode_flac_pcm16, encode_wav_pcm16,
 };
