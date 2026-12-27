@@ -6,6 +6,7 @@ pub mod deck_hw;
 pub mod global_hotkeys;
 pub mod hotkeys;
 pub mod ipc_server;
+pub mod obs;
 pub mod ptt;
 pub mod remote_control;
 pub mod state;

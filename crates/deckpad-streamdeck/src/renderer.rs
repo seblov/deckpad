@@ -147,6 +147,102 @@ impl RgbaImage {
             ImageRotation::Rotate180 => self.rotate_180(),
         }
     }
+
+    /// Alpha-blend `src` onto `self` with top-left corner at `(dst_x, dst_y)`.
+    pub fn blit(&mut self, src: &RgbaImage, dst_x: i32, dst_y: i32) {
+        for sy in 0..src.height {
+            let dy = dst_y + sy as i32;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            for sx in 0..src.width {
+                let dx = dst_x + sx as i32;
+                if dx < 0 || dx >= self.width as i32 {
+                    continue;
+                }
+                let Some(fg) = src.pixel(sx, sy) else {
+                    continue;
+                };
+                let alpha = fg[3];
+                if alpha == 0 {
+                    continue;
+                }
+                if alpha == 255 {
+                    self.set_pixel(dx, dy, fg);
+                    continue;
+                }
+                let bg = self.pixel(dx as u32, dy as u32).unwrap_or([0, 0, 0, 255]);
+                let a = u32::from(alpha);
+                let inv_a = 255 - a;
+                let blend = |f: u8, b: u8| -> u8 {
+                    ((u32::from(f) * a + u32::from(b) * inv_a + 127) / 255) as u8
+                };
+                self.set_pixel(
+                    dx,
+                    dy,
+                    [
+                        blend(fg[0], bg[0]),
+                        blend(fg[1], bg[1]),
+                        blend(fg[2], bg[2]),
+                        255,
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Resize the image to `(target_width, target_height)` using bilinear sampling.
+    pub fn resize_bilinear(&self, target_width: u32, target_height: u32) -> Self {
+        if target_width == 0 || target_height == 0 {
+            return Self::new(target_width, target_height, [0, 0, 0, 0]);
+        }
+        if self.width == target_width && self.height == target_height {
+            return self.clone();
+        }
+        if self.width == 0 || self.height == 0 {
+            return Self::new(target_width, target_height, [0, 0, 0, 0]);
+        }
+
+        let mut out = Self::new(target_width, target_height, [0, 0, 0, 0]);
+        let x_ratio = if target_width > 1 {
+            (self.width - 1) as f32 / (target_width - 1) as f32
+        } else {
+            0.0
+        };
+        let y_ratio = if target_height > 1 {
+            (self.height - 1) as f32 / (target_height - 1) as f32
+        } else {
+            0.0
+        };
+
+        for ty in 0..target_height {
+            let sy = ty as f32 * y_ratio;
+            let y0 = (sy.floor() as u32).min(self.height - 1);
+            let y1 = (y0 + 1).min(self.height - 1);
+            let wy = sy - y0 as f32;
+
+            for tx in 0..target_width {
+                let sx = tx as f32 * x_ratio;
+                let x0 = (sx.floor() as u32).min(self.width - 1);
+                let x1 = (x0 + 1).min(self.width - 1);
+                let wx = sx - x0 as f32;
+
+                let p00 = self.pixel(x0, y0).unwrap_or([0; 4]);
+                let p10 = self.pixel(x1, y0).unwrap_or([0; 4]);
+                let p01 = self.pixel(x0, y1).unwrap_or([0; 4]);
+                let p11 = self.pixel(x1, y1).unwrap_or([0; 4]);
+
+                let mut px = [0u8; 4];
+                for c in 0..4 {
+                    let top = p00[c] as f32 * (1.0 - wx) + p10[c] as f32 * wx;
+                    let bot = p01[c] as f32 * (1.0 - wx) + p11[c] as f32 * wx;
+                    px[c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                }
+                out.set_pixel(tx as i32, ty as i32, px);
+            }
+        }
+        out
+    }
 }
 
 /// RGBA key renderer for a fixed pixel size.
@@ -242,6 +338,158 @@ impl KeyRenderer {
         let descriptor = DeviceDescriptor::for_kind(kind)?;
         let image = Self::for_device(kind)?.render(visual, playback);
         Some(image.rotated(descriptor.image_rotation))
+    }
+}
+
+/// Visual content for one `200x100` dial segment on the Stream Deck+ `800x100` touchstrip.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TouchStripSegment {
+    pub title: String,
+    pub value: String,
+    /// Optional level/progress bar in `0.0..=1.0`.
+    pub progress: Option<f32>,
+    pub background_hex: Option<String>,
+    pub text_color_hex: Option<String>,
+    pub accent_hex: Option<String>,
+}
+
+/// Renderer for the Stream Deck+ `800x100` touchstrip (full strip or `200x100` dial segments).
+pub struct TouchStripRenderer;
+
+impl TouchStripRenderer {
+    pub const STRIP_WIDTH: u32 = 800;
+    pub const STRIP_HEIGHT: u32 = 100;
+    pub const SEGMENT_WIDTH: u32 = 200;
+    pub const SEGMENT_HEIGHT: u32 = 100;
+
+    /// Render a single `200x100` dial segment.
+    pub fn render_segment(segment: &TouchStripSegment) -> RgbaImage {
+        let bg = segment
+            .background_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(DEFAULT_BACKGROUND);
+        let fg = segment
+            .text_color_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(DEFAULT_TEXT_COLOR);
+        let accent = segment
+            .accent_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(PROGRESS_FILL_COLOR);
+
+        let mut img = RgbaImage::new(Self::SEGMENT_WIDTH, Self::SEGMENT_HEIGHT, bg);
+
+        if !segment.title.trim().is_empty() {
+            draw_label(&mut img, &segment.title, fg, Self::SEGMENT_WIDTH, 36);
+        }
+
+        if !segment.value.trim().is_empty() {
+            let value_text = segment.value.trim();
+            let scale = 2;
+            let advance = 6 * scale;
+            let text_w = value_text.chars().count() as u32 * advance - scale;
+            let start_x = ((Self::SEGMENT_WIDTH as i32 - text_w as i32) / 2).max(4);
+            draw_text(&mut img, value_text, start_x, 46, scale, fg);
+        }
+
+        if let Some(progress) = segment.progress {
+            let bar_x = 16;
+            let bar_y = 76;
+            let bar_w = Self::SEGMENT_WIDTH - 32;
+            let bar_h = 12;
+            img.fill_rect(bar_x, bar_y, bar_w, bar_h, PROGRESS_TRACK_COLOR);
+            let fill_w = (progress.clamp(0.0, 1.0) * bar_w as f32).round() as u32;
+            if fill_w > 0 {
+                img.fill_rect(bar_x, bar_y, fill_w, bar_h, accent);
+            }
+        }
+
+        img
+    }
+
+    /// Render all four `200x100` dial segments into a single `800x100` touchstrip image.
+    pub fn render_full(segments: &[TouchStripSegment; 4]) -> RgbaImage {
+        let mut strip = RgbaImage::new(Self::STRIP_WIDTH, Self::STRIP_HEIGHT, DEFAULT_BACKGROUND);
+        for (idx, segment) in segments.iter().enumerate() {
+            let seg_img = Self::render_segment(segment);
+            strip.blit(&seg_img, (idx as u32 * Self::SEGMENT_WIDTH) as i32, 0);
+        }
+        strip
+    }
+}
+
+/// Visual content for the Stream Deck Neo `248x58` infobar.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InfobarState {
+    pub left_text: String,
+    pub center_text: String,
+    pub right_text: String,
+    pub background_hex: Option<String>,
+    pub text_color_hex: Option<String>,
+    pub accent_hex: Option<String>,
+}
+
+/// Renderer for the Stream Deck Neo `248x58` infobar.
+pub struct InfobarRenderer;
+
+impl InfobarRenderer {
+    pub const WIDTH: u32 = 248;
+    pub const HEIGHT: u32 = 58;
+
+    /// Render the infobar upright (`248x58` RGBA).
+    pub fn render(state: &InfobarState) -> RgbaImage {
+        let bg = state
+            .background_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(DEFAULT_BACKGROUND);
+        let fg = state
+            .text_color_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(DEFAULT_TEXT_COLOR);
+        let accent = state
+            .accent_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(PROGRESS_FILL_COLOR);
+
+        let mut img = RgbaImage::new(Self::WIDTH, Self::HEIGHT, bg);
+        // Subtle accent strip along the top edge.
+        img.fill_rect(0, 0, Self::WIDTH, 3, accent);
+
+        let scale = 2;
+        let advance = 6 * scale;
+        let text_y = ((Self::HEIGHT as i32 - 7 * scale as i32) / 2).max(4);
+
+        let left = state.left_text.trim();
+        if !left.is_empty() {
+            draw_text(&mut img, left, 8, text_y, scale, fg);
+        }
+
+        let center = state.center_text.trim();
+        if !center.is_empty() {
+            let center_w = center.chars().count() as u32 * advance - scale;
+            let cx = ((Self::WIDTH as i32 - center_w as i32) / 2).max(4);
+            draw_text(&mut img, center, cx, text_y, scale, fg);
+        }
+
+        let right = state.right_text.trim();
+        if !right.is_empty() {
+            let right_w = right.chars().count() as u32 * advance - scale;
+            let rx = (Self::WIDTH as i32 - right_w as i32 - 8).max(4);
+            draw_text(&mut img, right, rx, text_y, scale, fg);
+        }
+
+        img
+    }
+
+    /// Render the infobar rotated 180° for direct Stream Deck Neo hardware upload.
+    pub fn render_for_neo(state: &InfobarState) -> RgbaImage {
+        Self::render(state).rotate_180()
     }
 }
 
@@ -788,5 +1036,53 @@ mod tests {
         assert_eq!(glyph(' '), [0; 7]);
         assert_eq!(glyph('a'), glyph('A'));
         assert_ne!(glyph('A'), [0; 7]);
+    }
+
+    #[test]
+    fn touchstrip_renderer_produces_segment_and_full_dimensions() {
+        let seg = TouchStripSegment {
+            title: "MIC".into(),
+            value: "75%".into(),
+            progress: Some(0.75),
+            background_hex: Some("#101020".into()),
+            text_color_hex: Some("#ffffff".into()),
+            accent_hex: Some("#00ff88".into()),
+        };
+        let seg_img = TouchStripRenderer::render_segment(&seg);
+        assert_eq!((seg_img.width, seg_img.height), (200, 100));
+        assert!(count_color(&seg_img, [0x00, 0xff, 0x88, 255]) > 0);
+        assert!(count_color(&seg_img, [0xff, 0xff, 0xff, 255]) > 0);
+
+        let full = TouchStripRenderer::render_full(&[
+            seg.clone(),
+            TouchStripSegment::default(),
+            TouchStripSegment::default(),
+            TouchStripSegment::default(),
+        ]);
+        assert_eq!((full.width, full.height), (800, 100));
+        assert_eq!(full.pixel(0, 0), Some([0x10, 0x10, 0x20, 255]));
+        assert_eq!(full.pixel(200, 0), Some(DEFAULT_BACKGROUND));
+    }
+
+    #[test]
+    fn infobar_renderer_produces_248x58_and_rotated_variant() {
+        let state = InfobarState {
+            left_text: "<".into(),
+            center_text: "PAGE 1".into(),
+            right_text: ">".into(),
+            background_hex: Some("#000000".into()),
+            text_color_hex: Some("#ffffff".into()),
+            accent_hex: Some("#38bdf8".into()),
+        };
+        let img = InfobarRenderer::render(&state);
+        assert_eq!((img.width, img.height), (248, 58));
+        assert_eq!(img.pixel(10, 0), Some([0x38, 0xbd, 0xf8, 255]));
+        assert!(count_color(&img, [255, 255, 255, 255]) > 0);
+
+        let rotated = InfobarRenderer::render_for_neo(&state);
+        assert_eq!((rotated.width, rotated.height), (248, 58));
+        assert_eq!(rotated, img.rotate_180());
+        // Top accent bar moved to bottom after 180° rotation.
+        assert_eq!(rotated.pixel(10, 57), Some([0x38, 0xbd, 0xf8, 255]));
     }
 }

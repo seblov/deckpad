@@ -166,6 +166,38 @@ impl DeviceDescriptor {
         }
         Self::from_product_id(product_id)
     }
+
+    /// Touchstrip LCD dimensions `(width, height)` for Stream Deck+ (`800x100`).
+    pub fn touchstrip_size(&self) -> Option<(u16, u16)> {
+        match self.kind {
+            DeckDeviceKind::ElgatoPlus => Some((800, 100)),
+            _ => None,
+        }
+    }
+
+    /// Infobar LCD dimensions `(width, height)` for Stream Deck Neo (`248x58`).
+    pub fn infobar_size(&self) -> Option<(u16, u16)> {
+        match self.kind {
+            DeckDeviceKind::ElgatoNeo => Some((248, 58)),
+            _ => None,
+        }
+    }
+
+    /// Number of capacitive touch points on the device (`2` on Stream Deck Neo).
+    pub fn touch_point_count(&self) -> u8 {
+        match self.kind {
+            DeckDeviceKind::ElgatoNeo => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn has_touchstrip(&self) -> bool {
+        self.touchstrip_size().is_some()
+    }
+
+    pub fn has_infobar(&self) -> bool {
+        self.infobar_size().is_some()
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +317,27 @@ mod tests {
             }
         }
         assert!(DeviceDescriptor::for_kind(DeckDeviceKind::Virtual { rows: 3, cols: 5 }).is_none());
+    }
+
+    #[test]
+    fn plus_and_neo_extra_hardware_capabilities() {
+        let plus = DeviceDescriptor::for_kind(DeckDeviceKind::ElgatoPlus).unwrap();
+        assert_eq!(plus.dial_count, 4);
+        assert_eq!(plus.touchstrip_size(), Some((800, 100)));
+        assert!(plus.has_touchstrip());
+        assert!(!plus.has_infobar());
+        assert_eq!(plus.touch_point_count(), 0);
+
+        let neo = DeviceDescriptor::for_kind(DeckDeviceKind::ElgatoNeo).unwrap();
+        assert_eq!(neo.dial_count, 0);
+        assert_eq!(neo.infobar_size(), Some((248, 58)));
+        assert!(neo.has_infobar());
+        assert!(!neo.has_touchstrip());
+        assert_eq!(neo.touch_point_count(), 2);
+
+        let mk2 = DeviceDescriptor::for_kind(DeckDeviceKind::ElgatoMk2).unwrap();
+        assert!(!mk2.has_touchstrip());
+        assert!(!mk2.has_infobar());
+        assert_eq!(mk2.touch_point_count(), 0);
     }
 }

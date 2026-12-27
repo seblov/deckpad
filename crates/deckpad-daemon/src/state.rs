@@ -1265,14 +1265,21 @@ impl DaemonState {
 
     /// Dispatch a key press on a deck (or virtual grid) through the action executor.
     pub fn trigger_deck_key(&mut self, deck_id: &str, key_index: usize) -> Result<(), String> {
-        let events = ActionExecutor::handle_input(
-            &mut self.decks,
-            deck_id,
-            DeckInput::KeyPress { key_index },
-        )
-        .map_err(|err| err.to_string())?;
-        self.apply_deck_events(events);
-        Ok(())
+        self.handle_deck_input(deck_id, DeckInput::KeyPress { key_index })
+            .map(|_| ())
+    }
+
+    /// Dispatch any hardware or virtual [`DeckInput`] (keys, Plus dials/touch, Neo touch points)
+    /// through the action executor and apply resulting events to daemon state.
+    pub fn handle_deck_input(
+        &mut self,
+        deck_id: &str,
+        input: DeckInput,
+    ) -> Result<Vec<DeckEvent>, String> {
+        let events = ActionExecutor::handle_input(&mut self.decks, deck_id, input)
+            .map_err(|err| err.to_string())?;
+        self.apply_deck_events(events.clone());
+        Ok(events)
     }
 
     pub fn set_deck_brightness(&mut self, deck_id: &str, percent: u8) -> Result<(), String> {
@@ -1495,6 +1502,13 @@ impl DaemonState {
             DeckAction::MediaControl(key) => {
                 if let Err(err) = crate::actions_exec::send_media_key(key) {
                     tracing::warn!(key = ?key, error = %err, "media key action failed");
+                }
+            }
+            DeckAction::Obs(obs_action) => {
+                if let Err(err) =
+                    crate::actions_exec::execute_obs_action(&self.config.obs, &obs_action)
+                {
+                    tracing::warn!(action = ?obs_action, error = %err, "OBS WebSocket action failed");
                 }
             }
             DeckAction::Delay { millis } => {

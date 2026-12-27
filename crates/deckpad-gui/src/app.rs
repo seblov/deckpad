@@ -2197,7 +2197,12 @@ impl DeckPadApp {
                 DeckEvent::KeyPressed { .. }
                 | DeckEvent::KeyReleased { .. }
                 | DeckEvent::DialRotated { .. }
-                | DeckEvent::DialPressed { .. } => {}
+                | DeckEvent::DialPressed { .. }
+                | DeckEvent::DialReleased { .. }
+                | DeckEvent::TouchTapped { .. }
+                | DeckEvent::TouchSwiped { .. }
+                | DeckEvent::TouchPointPressed { .. }
+                | DeckEvent::TouchPointReleased { .. } => {}
                 DeckEvent::PageChanged { page_index, .. } => {
                     self.selected_key = None;
                     self.inspector_synced = None;

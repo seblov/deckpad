@@ -2,13 +2,18 @@
 //! connection lifecycle, profile assignment, page/folder navigation, and key bindings.
 
 use crate::StreamDeckError;
-use crate::codec::encode_for_device;
+use crate::codec::{encode_for_device, encode_neo_infobar_jpeg, encode_touchstrip_jpeg};
 use crate::device::DeviceDescriptor;
 use crate::hid_protocol::{
-    build_brightness_report, build_key_image_reports, build_reset_report,
+    PLUS_TOUCHSTRIP_HEIGHT, PLUS_TOUCHSTRIP_SEGMENT_WIDTH, PLUS_TOUCHSTRIP_SEGMENTS,
+    PLUS_TOUCHSTRIP_WIDTH, build_brightness_report, build_infobar_image_reports,
+    build_key_image_reports, build_reset_report, build_touchstrip_image_reports,
 };
 use crate::hidapi_transport::{HidApiTransport, discover_elgato_devices};
-use crate::renderer::{KeyRenderer, PlaybackState};
+use crate::renderer::{
+    InfobarRenderer, InfobarState, KeyRenderer, PlaybackState, RgbaImage, TouchStripRenderer,
+    TouchStripSegment,
+};
 use crate::transport::{HidTransport, MemoryTransport};
 use deckpad_core::deck::{DeckAction, DeckDeviceKind, DeckKey, DeckPage, DeckProfile, KeyVisual};
 use std::collections::{BTreeMap, HashMap};
@@ -341,6 +346,90 @@ impl DeckManager {
             self.write_report(deck_id, report)?;
         }
         Ok(())
+    }
+
+    /// Upload an RGBA image to a sub-rectangle `(x, y)` on a Stream Deck+ touchstrip.
+    pub fn upload_touchstrip_region(
+        &mut self,
+        deck_id: &str,
+        x: u16,
+        y: u16,
+        image: &RgbaImage,
+    ) -> Result<(), StreamDeckError> {
+        let descriptor = self.deck_descriptor(deck_id)?;
+        let width = u16::try_from(image.width).map_err(|_| {
+            StreamDeckError::ImageEncoding(format!("width {} exceeds u16", image.width))
+        })?;
+        let height = u16::try_from(image.height).map_err(|_| {
+            StreamDeckError::ImageEncoding(format!("height {} exceeds u16", image.height))
+        })?;
+        let encoded = encode_touchstrip_jpeg(image)?;
+        let reports =
+            build_touchstrip_image_reports(descriptor, x, y, width, height, &encoded)?;
+        for report in &reports {
+            self.write_report(deck_id, report)?;
+        }
+        Ok(())
+    }
+
+    /// Upload a full `800x100` RGBA image to a Stream Deck+ touchstrip.
+    pub fn upload_touchstrip_full(
+        &mut self,
+        deck_id: &str,
+        image: &RgbaImage,
+    ) -> Result<(), StreamDeckError> {
+        if image.width != u32::from(PLUS_TOUCHSTRIP_WIDTH)
+            || image.height != u32::from(PLUS_TOUCHSTRIP_HEIGHT)
+        {
+            return Err(StreamDeckError::ImageEncoding(format!(
+                "full touchstrip image must be {}x{}, got {}x{}",
+                PLUS_TOUCHSTRIP_WIDTH, PLUS_TOUCHSTRIP_HEIGHT, image.width, image.height
+            )));
+        }
+        self.upload_touchstrip_region(deck_id, 0, 0, image)
+    }
+
+    /// Render and upload one `200x100` dial segment (`segment_index` in `0..4`)
+    /// on a Stream Deck+ touchstrip.
+    pub fn upload_touchstrip_segment(
+        &mut self,
+        deck_id: &str,
+        segment_index: u8,
+        segment: &TouchStripSegment,
+    ) -> Result<(), StreamDeckError> {
+        if segment_index >= PLUS_TOUCHSTRIP_SEGMENTS {
+            return Err(StreamDeckError::ImageEncoding(format!(
+                "touchstrip segment index {segment_index} out of range (0..{PLUS_TOUCHSTRIP_SEGMENTS})"
+            )));
+        }
+        let x = u16::from(segment_index) * PLUS_TOUCHSTRIP_SEGMENT_WIDTH;
+        let image = TouchStripRenderer::render_segment(segment);
+        self.upload_touchstrip_region(deck_id, x, 0, &image)
+    }
+
+    /// Encode (rotated 180° JPEG) and upload a `248x58` RGBA image to a Stream Deck Neo infobar.
+    pub fn upload_infobar(
+        &mut self,
+        deck_id: &str,
+        image: &RgbaImage,
+    ) -> Result<(), StreamDeckError> {
+        let descriptor = self.deck_descriptor(deck_id)?;
+        let encoded = encode_neo_infobar_jpeg(image)?;
+        let reports = build_infobar_image_reports(descriptor, &encoded)?;
+        for report in &reports {
+            self.write_report(deck_id, report)?;
+        }
+        Ok(())
+    }
+
+    /// Render an [`InfobarState`] and upload it to a Stream Deck Neo infobar.
+    pub fn render_and_upload_infobar(
+        &mut self,
+        deck_id: &str,
+        state: &InfobarState,
+    ) -> Result<(), StreamDeckError> {
+        let image = InfobarRenderer::render(state);
+        self.upload_infobar(deck_id, &image)
     }
 
     /// Resolve the key bound to `key_index` on the deck's currently active page.
@@ -1108,5 +1197,89 @@ mod tests {
         }
         // A second scan must not fail or duplicate already-connected decks.
         assert!(mgr.connect_discovered_devices().is_ok());
+    }
+
+    #[test]
+    fn upload_plus_touchstrip_and_neo_infobar_reports() {
+        let mut mgr = DeckManager::new();
+
+        let plus_transport = MemoryTransport::new();
+        let plus_probe = plus_transport.clone();
+        mgr.connect_deck(
+            ConnectedDeck {
+                id: "plus-1".into(),
+                serial: None,
+                kind: DeckDeviceKind::ElgatoPlus,
+                active_page: 0,
+            },
+            Box::new(plus_transport),
+            profile_with_pages(DeckDeviceKind::ElgatoPlus, &["Main"]),
+        )
+        .unwrap();
+
+        let seg = TouchStripSegment {
+            title: "VOL".into(),
+            value: "80%".into(),
+            progress: Some(0.8),
+            ..Default::default()
+        };
+        mgr.upload_touchstrip_segment("plus-1", 1, &seg).unwrap();
+        let seg_reports = plus_probe.take_written_reports();
+        assert!(!seg_reports.is_empty());
+        assert_eq!(&seg_reports[0][0..2], &[0x02, 0x0C]);
+        assert_eq!(
+            u16::from_le_bytes(seg_reports[0][2..4].try_into().unwrap()),
+            200
+        );
+
+        let full = TouchStripRenderer::render_full(&[
+            seg,
+            TouchStripSegment::default(),
+            TouchStripSegment::default(),
+            TouchStripSegment::default(),
+        ]);
+        mgr.upload_touchstrip_full("plus-1", &full).unwrap();
+        let full_reports = plus_probe.take_written_reports();
+        assert!(!full_reports.is_empty());
+        assert_eq!(
+            u16::from_le_bytes(full_reports[0][6..8].try_into().unwrap()),
+            800
+        );
+
+        let neo_transport = MemoryTransport::new();
+        let neo_probe = neo_transport.clone();
+        mgr.connect_deck(
+            ConnectedDeck {
+                id: "neo-1".into(),
+                serial: None,
+                kind: DeckDeviceKind::ElgatoNeo,
+                active_page: 0,
+            },
+            Box::new(neo_transport),
+            profile_with_pages(DeckDeviceKind::ElgatoNeo, &["Main"]),
+        )
+        .unwrap();
+
+        mgr.render_and_upload_infobar(
+            "neo-1",
+            &InfobarState {
+                center_text: "MAIN".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let neo_reports = neo_probe.take_written_reports();
+        assert!(!neo_reports.is_empty());
+        assert_eq!(&neo_reports[0][0..2], &[0x02, 0x0B]);
+
+        // Cross-device mismatches fail cleanly.
+        assert!(matches!(
+            mgr.render_and_upload_infobar("plus-1", &InfobarState::default()),
+            Err(StreamDeckError::UnsupportedDevice(_))
+        ));
+        assert!(matches!(
+            mgr.upload_touchstrip_full("neo-1", &full),
+            Err(StreamDeckError::UnsupportedDevice(_))
+        ));
     }
 }

@@ -1,6 +1,7 @@
 //! Direct native Elgato Stream Deck USB HID driver layer, key renderer, and unified virtual/physical deck manager.
 
 pub mod actions;
+pub mod animation;
 pub mod codec;
 pub mod device;
 pub mod hid_protocol;
@@ -10,12 +11,20 @@ pub mod renderer;
 pub mod transport;
 
 pub use actions::{ActionExecutor, DeckEvent, DeckInput};
+pub use animation::{
+    AnimatedKeyTicker, AnimationFrameUpdate, DecodedGif, DecodedGifFrame, EncodedAnimationFrame,
+    PreparedKeyAnimation, decode_gif_bytes, decode_gif_file,
+};
 pub use device::{
     DeviceDescriptor, ELGATO_DEVICES, ELGATO_VENDOR_ID, ImageFormat, ImageRotation, pid,
 };
+pub use hid_protocol::{HardwareInputReport, InputReportDecoder};
 pub use hidapi_transport::{DiscoveredHidDeck, HidApiTransport, discover_elgato_devices};
 pub use manager::{ConnectedDeck, DeckManager};
-pub use renderer::{KeyRenderer, PlaybackState, RgbaImage};
+pub use renderer::{
+    InfobarRenderer, InfobarState, KeyRenderer, PlaybackState, RgbaImage, TouchStripRenderer,
+    TouchStripSegment,
+};
 pub use transport::{HidTransport, MemoryTransport};
 
 use thiserror::Error;
