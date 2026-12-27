@@ -175,74 +175,15 @@ pub fn send_media_key(key: MediaKey) -> Result<(), String> {
 
 #[cfg(windows)]
 mod win_input {
+    use crate::win_input::{
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, key_event, send_inputs,
+    };
     use deckpad_core::deck::MediaKey;
-    use std::mem::size_of;
 
-    const INPUT_KEYBOARD: u32 = 1;
-    const KEYEVENTF_KEYUP: u32 = 0x0002;
-    const KEYEVENTF_UNICODE: u32 = 0x0004;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct KeybdInput {
-        w_vk: u16,
-        w_scan: u16,
-        dw_flags: u32,
-        time: u32,
-        dw_extra_info: usize,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    union InputUnion {
-        ki: KeybdInput,
-        _pad: [u8; 32],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Input {
-        r#type: u32,
-        u: InputUnion,
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
-    }
-
-    fn key_event(vk: u16, scan: u16, flags: u32) -> Input {
-        Input {
-            r#type: INPUT_KEYBOARD,
-            u: InputUnion {
-                ki: KeybdInput {
-                    w_vk: vk,
-                    w_scan: scan,
-                    dw_flags: flags,
-                    time: 0,
-                    dw_extra_info: 0,
-                },
-            },
-        }
-    }
-
-    fn dispatch_inputs(inputs: &[Input]) -> Result<(), String> {
-        if inputs.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: inputs is a contiguous slice of valid Win32 INPUT structs.
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<Input>() as i32,
-            )
-        };
-        if sent == 0 {
-            Err("Win32 SendInput returned 0".into())
-        } else {
-            Ok(())
-        }
+    fn dispatch_inputs(inputs: &[crate::win_input::Input]) -> Result<(), String> {
+        send_inputs(inputs)
+            .map(|_| ())
+            .map_err(|err| format!("Win32 SendInput failed: {err}"))
     }
 
     fn parse_vk(token: &str) -> Option<u16> {

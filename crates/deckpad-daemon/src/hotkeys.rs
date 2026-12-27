@@ -125,6 +125,8 @@ pub enum HotkeyTarget {
     SoundId(SoundId),
     /// 1-based Soundpad-compatible sound index.
     Index(u32),
+    /// Stop all active soundboard playback.
+    StopAll,
 }
 
 /// Result of dispatching a hotkey press.
@@ -199,11 +201,24 @@ impl HotkeyDispatcher {
             .map(|(_, target)| *target)
     }
 
+    /// All currently configured `(binding, target)` pairs.
+    pub fn bindings(&self) -> &[(HotkeyBinding, HotkeyTarget)] {
+        &self.bindings
+    }
+
+    /// All currently bound [`HotkeyBinding`]s.
+    pub fn active_bindings(&self) -> Vec<HotkeyBinding> {
+        self.bindings.iter().map(|(binding, _)| *binding).collect()
+    }
+
     /// Resolve a hotkey press against `active`, the target currently playing (if any).
     pub fn dispatch(&self, binding: HotkeyBinding, active: Option<HotkeyTarget>) -> HotkeyAction {
         let Some(target) = self.target_for(binding) else {
             return HotkeyAction::Unbound;
         };
+        if target == HotkeyTarget::StopAll {
+            return HotkeyAction::Stop;
+        }
         if self.auto_stop_by_hotkey && active == Some(target) {
             HotkeyAction::Stop
         } else {
@@ -362,5 +377,23 @@ mod tests {
         dispatcher.bind(f1, first);
         dispatcher.clear();
         assert_eq!(dispatcher.dispatch(f1, None), HotkeyAction::Unbound);
+    }
+
+    #[test]
+    fn stop_all_target_always_dispatches_stop_and_lists_active_bindings() {
+        let f1 = HotkeyBinding::parse("Ctrl+F1").unwrap();
+        let esc = HotkeyBinding::parse("Ctrl+Shift+Escape").unwrap();
+        let mut dispatcher = HotkeyDispatcher::with_auto_stop(false);
+        dispatcher.bind(f1, HotkeyTarget::Index(1));
+        dispatcher.bind(esc, HotkeyTarget::StopAll);
+
+        assert_eq!(dispatcher.active_bindings(), vec![f1, esc]);
+        assert_eq!(dispatcher.bindings().len(), 2);
+        // StopAll always resolves to Stop even with auto_stop_by_hotkey disabled or nothing active.
+        assert_eq!(dispatcher.dispatch(esc, None), HotkeyAction::Stop);
+        assert_eq!(
+            dispatcher.dispatch(esc, Some(HotkeyTarget::Index(1))),
+            HotkeyAction::Stop
+        );
     }
 }
