@@ -5,20 +5,47 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
+use crate::apo_sink::{MicControlState, MicInjectionMode, MicInjectionSink};
 use crate::backend::{AudioBackend, AudioDeviceInfo, AudioError, DeviceKind};
 use crate::decoder::{convert_channels_interleaved, resample_interleaved};
 use crate::playback::PlaybackEngine;
 
-/// Live OS audio backend backed by CPAL.
+/// Live OS audio backend backed by CPAL, with optional live microphone injection sink
+/// (e.g. Windows APO shared-memory transport).
 #[derive(Default)]
 pub struct CpalBackend {
     output_stream: Option<cpal::Stream>,
+    mic_sink: Option<Arc<dyn MicInjectionSink>>,
     running: bool,
 }
 
 impl CpalBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach or replace the microphone injection sink fed by the live render callback.
+    ///
+    /// Call before `start_playback_stream*` (or re-call `start_playback_stream_for_device`)
+    /// so the active output stream picks up the new sink.
+    pub fn set_mic_sink(&mut self, sink: Option<Arc<dyn MicInjectionSink>>) {
+        if let Some(prev) = self.mic_sink.as_ref() {
+            prev.deactivate();
+        }
+        self.mic_sink = sink;
+    }
+
+    /// Returns the currently attached microphone injection sink, if any.
+    pub fn mic_sink(&self) -> Option<&Arc<dyn MicInjectionSink>> {
+        self.mic_sink.as_ref()
+    }
+
+    /// Active microphone injection transport mode.
+    pub fn mic_injection_mode(&self) -> MicInjectionMode {
+        match self.mic_sink.as_ref() {
+            Some(sink) => sink.mode(),
+            None => MicInjectionMode::Disabled,
+        }
     }
 
     /// Open the default output speaker device and start pulling rendered frames from `engine`.
@@ -63,7 +90,13 @@ impl CpalBackend {
         let sample_format = supported.sample_format();
         let config = supported.config();
         self.stop_playback_stream();
-        let stream = build_output_stream(&device, config, sample_format, engine)?;
+        let stream = build_output_stream(
+            &device,
+            config,
+            sample_format,
+            engine,
+            self.mic_sink.clone(),
+        )?;
         stream
             .play()
             .map_err(|err| AudioError::Backend(format!("failed to start output stream: {err}")))?;
@@ -75,6 +108,9 @@ impl CpalBackend {
     /// Stop and release the active speaker output stream, if any.
     pub fn stop_playback_stream(&mut self) {
         self.output_stream = None;
+        if let Some(sink) = self.mic_sink.as_ref() {
+            sink.deactivate();
+        }
         self.running = false;
     }
 
@@ -241,20 +277,21 @@ fn build_output_stream(
     config: StreamConfig,
     sample_format: SampleFormat,
     engine: Arc<Mutex<PlaybackEngine>>,
+    mic_sink: Option<Arc<dyn MicInjectionSink>>,
 ) -> Result<cpal::Stream, AudioError> {
     match sample_format {
-        SampleFormat::F32 => build_typed_stream::<f32>(device, config, engine),
-        SampleFormat::F64 => build_typed_stream::<f64>(device, config, engine),
-        SampleFormat::I16 => build_typed_stream::<i16>(device, config, engine),
-        SampleFormat::U16 => build_typed_stream::<u16>(device, config, engine),
-        SampleFormat::I32 => build_typed_stream::<i32>(device, config, engine),
-        SampleFormat::U32 => build_typed_stream::<u32>(device, config, engine),
-        SampleFormat::I8 => build_typed_stream::<i8>(device, config, engine),
-        SampleFormat::U8 => build_typed_stream::<u8>(device, config, engine),
-        SampleFormat::I64 => build_typed_stream::<i64>(device, config, engine),
-        SampleFormat::U64 => build_typed_stream::<u64>(device, config, engine),
-        SampleFormat::I24 => build_typed_stream::<cpal::I24>(device, config, engine),
-        SampleFormat::U24 => build_typed_stream::<cpal::U24>(device, config, engine),
+        SampleFormat::F32 => build_typed_stream::<f32>(device, config, engine, mic_sink),
+        SampleFormat::F64 => build_typed_stream::<f64>(device, config, engine, mic_sink),
+        SampleFormat::I16 => build_typed_stream::<i16>(device, config, engine, mic_sink),
+        SampleFormat::U16 => build_typed_stream::<u16>(device, config, engine, mic_sink),
+        SampleFormat::I32 => build_typed_stream::<i32>(device, config, engine, mic_sink),
+        SampleFormat::U32 => build_typed_stream::<u32>(device, config, engine, mic_sink),
+        SampleFormat::I8 => build_typed_stream::<i8>(device, config, engine, mic_sink),
+        SampleFormat::U8 => build_typed_stream::<u8>(device, config, engine, mic_sink),
+        SampleFormat::I64 => build_typed_stream::<i64>(device, config, engine, mic_sink),
+        SampleFormat::U64 => build_typed_stream::<u64>(device, config, engine, mic_sink),
+        SampleFormat::I24 => build_typed_stream::<cpal::I24>(device, config, engine, mic_sink),
+        SampleFormat::U24 => build_typed_stream::<cpal::U24>(device, config, engine, mic_sink),
         other => Err(AudioError::Backend(format!(
             "unsupported output sample format: {other}"
         ))),
@@ -265,6 +302,7 @@ fn build_typed_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     engine: Arc<Mutex<PlaybackEngine>>,
+    mic_sink: Option<Arc<dyn MicInjectionSink>>,
 ) -> Result<cpal::Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
@@ -290,18 +328,24 @@ where
                     data.fill(T::EQUILIBRIUM);
                     return;
                 };
-                let (engine_rate, engine_channels) = {
+                let (engine_rate, engine_channels, block_voice, mic_amp_db) = {
                     let cfg = engine.config();
-                    (cfg.sample_rate.max(1), cfg.channels.max(1))
+                    (
+                        cfg.sample_rate.max(1),
+                        cfg.channels.max(1),
+                        cfg.block_voice,
+                        cfg.mic_amp_db,
+                    )
                 };
-                let engine_channels = usize::from(engine_channels);
+                let was_mic_active = engine.has_mic_routed_voice();
+                let engine_channels_usize = usize::from(engine_channels);
                 let in_frames = if engine_rate == stream_rate {
                     frames
                 } else {
                     ((frames as u128 * u128::from(engine_rate) + u128::from(stream_rate) - 1)
                         / u128::from(stream_rate)) as usize
                 };
-                let samples_needed = in_frames * engine_channels;
+                let samples_needed = in_frames * engine_channels_usize;
                 if mic_in.len() < samples_needed {
                     mic_in.resize(samples_needed, 0.0);
                     mic_out.resize(samples_needed, 0.0);
@@ -313,7 +357,27 @@ where
                     &mut speaker_out[..samples_needed],
                 );
                 drop(engine);
-                let rendered_samples = &speaker_out[..rendered * engine_channels];
+
+                let rendered_sample_count = rendered * engine_channels_usize;
+                if let Some(sink) = mic_sink.as_ref() {
+                    if was_mic_active {
+                        sink.update_control(MicControlState {
+                            active: true,
+                            block_voice,
+                            mic_amp_db,
+                            sound_gain: 1.0,
+                        });
+                        sink.push_interleaved(
+                            &mic_out[..rendered_sample_count],
+                            engine_rate,
+                            engine_channels,
+                        );
+                    } else {
+                        sink.deactivate();
+                    }
+                }
+
+                let rendered_samples = &speaker_out[..rendered_sample_count];
 
                 let rate_converted: &[f32] = if engine_rate == stream_rate {
                     rendered_samples
@@ -321,19 +385,19 @@ where
                     resampled.clear();
                     resampled.extend(resample_interleaved(
                         rendered_samples,
-                        engine_channels as u16,
+                        engine_channels,
                         engine_rate,
                         stream_rate,
                     ));
                     &resampled
                 };
-                let final_samples: &[f32] = if engine_channels == stream_channels {
+                let final_samples: &[f32] = if engine_channels_usize == stream_channels {
                     rate_converted
                 } else {
                     converted.clear();
                     converted.extend(convert_channels_interleaved(
                         rate_converted,
-                        engine_channels as u16,
+                        engine_channels,
                         device_channels,
                     ));
                     &converted

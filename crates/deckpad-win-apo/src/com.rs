@@ -301,17 +301,112 @@ pub extern "system" fn DllGetClassObject(
     hr
 }
 
-/// In-process registration never writes HKLM; the elevated DeckPad helper owns
-/// registry execution, so this returns `E_ACCESSDENIED`.
-#[unsafe(no_mangle)]
-pub extern "system" fn DllRegisterServer() -> i32 {
-    E_ACCESSDENIED
+/// Testable COM registration helper executing `ApoRegistrationSpec::registration_ops`
+/// against any [`crate::registry::RegistryStore`].
+pub fn register_server_with(
+    store: &mut impl crate::registry::RegistryStore,
+    dll_path: &str,
+) -> i32 {
+    if dll_path.trim().is_empty() {
+        return E_INVALIDARG;
+    }
+    let spec = crate::registry::ApoRegistrationSpec::new(dll_path);
+    match crate::registry::register_apo(store, &spec) {
+        Ok(()) => S_OK,
+        Err(err) => err.to_hresult(),
+    }
 }
 
-/// Nothing is deleted in-process and absent keys are tolerated, so `S_OK`.
+/// Testable COM unregistration helper executing `ApoRegistrationSpec::unregistration_ops`
+/// against any [`crate::registry::RegistryStore`].
+pub fn unregister_server_with(store: &mut impl crate::registry::RegistryStore) -> i32 {
+    let spec = crate::registry::ApoRegistrationSpec::new("");
+    match crate::registry::unregister_apo(store, &spec) {
+        Ok(()) => S_OK,
+        Err(err) => err.to_hresult(),
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn current_dll_path() -> Option<String> {
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const c_void,
+            ph_module: *mut *mut c_void,
+        ) -> i32;
+        fn GetModuleFileNameW(
+            h_module: *mut c_void,
+            lp_filename: *mut u16,
+            n_size: u32,
+        ) -> u32;
+    }
+
+    let mut module: *mut c_void = ptr::null_mut();
+    let anchor = DllRegisterServer as *const c_void;
+    // SAFETY: `anchor` is the address of a function inside this DLL;
+    // `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT` does not increment refcount.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            anchor,
+            &mut module,
+        )
+    };
+    if ok == 0 || module.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: `module` is a live HMODULE for this DLL and `buf` has 1024 elements.
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Standard `DllRegisterServer`.
+///
+/// On Windows production DLL builds, resolves this DLL's path and writes the
+/// DeckPad APO class + COM `InprocServer32` keys (rolling back on failure).
+/// In unit-test and non-Windows builds, returns `E_ACCESSDENIED` without
+/// mutating the live registry.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllRegisterServer() -> i32 {
+    #[cfg(all(windows, not(test)))]
+    {
+        let Some(dll_path) = current_dll_path() else {
+            return E_INVALIDARG;
+        };
+        let mut reg = crate::registry::WindowsRegistry;
+        register_server_with(&mut reg, &dll_path)
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        E_ACCESSDENIED
+    }
+}
+
+/// Standard `DllUnregisterServer`.
+///
+/// On Windows production DLL builds, removes only DeckPad-owned APO/CLSID keys
+/// (tolerating absent keys). In unit-test and non-Windows builds, returns `S_OK`
+/// without mutating the live registry.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> i32 {
-    S_OK
+    #[cfg(all(windows, not(test)))]
+    {
+        let mut reg = crate::registry::WindowsRegistry;
+        unregister_server_with(&mut reg)
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        S_OK
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +571,30 @@ mod tests {
         assert_eq!(unsafe { (vtbl2.lock_server)(factory2, 0) }, S_OK);
         assert_eq!(unsafe { (vtbl2.release)(factory2) }, 0);
         assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn register_and_unregister_server_with_dry_run_registry() {
+        use crate::registry::{ApoRegistrationSpec, DryRunRegistry, RegistryError, is_apo_registered};
+
+        let dll_path = r"C:\Program Files\DeckPad\deckpad_win_apo.dll";
+        let spec = ApoRegistrationSpec::new(dll_path);
+        let mut reg = DryRunRegistry::new();
+
+        assert_eq!(register_server_with(&mut reg, ""), E_INVALIDARG);
+        assert!(!is_apo_registered(&reg, &spec));
+
+        assert_eq!(register_server_with(&mut reg, dll_path), S_OK);
+        assert!(is_apo_registered(&reg, &spec));
+
+        assert_eq!(unregister_server_with(&mut reg), S_OK);
+        assert!(!is_apo_registered(&reg, &spec));
+        // Second unregister is idempotent.
+        assert_eq!(unregister_server_with(&mut reg), S_OK);
+
+        // Non-elevated failure maps to E_ACCESSDENIED.
+        reg.set_write_failure(Some(RegistryError::AccessDenied));
+        assert_eq!(register_server_with(&mut reg, dll_path), E_ACCESSDENIED);
+        assert!(!is_apo_registered(&reg, &spec));
     }
 }

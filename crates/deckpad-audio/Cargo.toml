@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 deckpad-core.workspace = true
+deckpad-win-apo = { path = "../deckpad-win-apo" }
 thiserror.workspace = true
 cpal = "0.18"
 symphonia = { version = "0.6", features = ["mp3", "pcm", "wav", "flac", "ogg", "vorbis", "aac", "isomp4"] }

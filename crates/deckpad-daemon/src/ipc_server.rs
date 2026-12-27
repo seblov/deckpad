@@ -219,17 +219,62 @@ fn set_audio_devices(
         state.save_config();
         return Ok(());
     };
+    let input_changed = state.config.audio.input_device != input_device;
+    let candidate_sink = if input_changed {
+        let (sample_rate, channels) = {
+            let engine = state
+                .playback_engine
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let cfg = engine.config();
+            (cfg.sample_rate.max(1), cfg.channels.max(1))
+        };
+        match deckpad_audio::create_windows_apo_sink_or_fallback(
+            input_device.as_deref(),
+            sample_rate,
+            channels,
+            state.config.audio.windows_allow_virtual_fallback,
+        ) {
+            Ok(sink) => Some(sink),
+            Err(err) => {
+                warn!(
+                    input_device = ?input_device,
+                    error = %err,
+                    "failed to build microphone injection sink for new input device"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let engine = Arc::clone(&state.playback_engine);
     let stream_device = output_device.clone();
-    let (result, stream_active) = {
+    let (result, stream_active, installed_sink) = {
         let mut backend = backend.lock().unwrap_or_else(|poison| poison.into_inner());
+        let prev_sink = backend.mic_sink().cloned();
+        if let Some(sink) = candidate_sink.as_ref() {
+            backend.set_mic_sink(Some(Arc::clone(sink)));
+        }
         let result = backend.start_playback_stream_for_device(engine, stream_device.as_deref());
-        (result, backend.is_playback_stream_active())
+        let installed = if result.is_ok() {
+            candidate_sink
+        } else {
+            if candidate_sink.is_some() {
+                backend.set_mic_sink(prev_sink);
+            }
+            None
+        };
+        (result, backend.is_playback_stream_active(), installed)
     };
     match result {
         Ok(()) => {
             state.config.audio.input_device = input_device;
             state.config.audio.output_device = output_device;
+            if let Some(sink) = installed_sink {
+                state.mic_sink = Some(sink);
+            }
             state.save_config();
             state.record_audio_stream_result(Ok(()));
             info!(output_device = ?stream_device, "switched speaker playback stream");

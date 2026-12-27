@@ -187,10 +187,22 @@ fn main() -> Result<()> {
     }
 
     let output_backend = Arc::new(Mutex::new(CpalBackend::new()));
+    state.cpal_backend = Some(Arc::clone(&output_backend));
+    match state.configure_mic_sink() {
+        Ok(mode) => info!(mic_injection = ?mode, "microphone injection sink configured"),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "microphone injection sink unavailable; continuing with speaker-only playback"
+        ),
+    }
+    let output_device = state.config.audio.output_device.clone();
     let stream_result = output_backend
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .start_playback_stream(Arc::clone(&state.playback_engine));
+        .start_playback_stream_for_device(
+            Arc::clone(&state.playback_engine),
+            output_device.as_deref(),
+        );
     match stream_result {
         Ok(()) => {
             state.record_audio_stream_result(Ok(()));
@@ -205,7 +217,6 @@ fn main() -> Result<()> {
             );
         }
     }
-    state.cpal_backend = Some(Arc::clone(&output_backend));
 
     let state = Arc::new(Mutex::new(state));
 

@@ -447,6 +447,13 @@ impl PlaybackEngine {
             && self.voices.iter().any(|voice| routes_mic(voice.routing))
     }
 
+    /// Whether the engine is actively playing (not paused/stopped) with at least one
+    /// voice routed to the microphone (`MicOnly` or `MicAndSpeakers`).
+    pub fn has_mic_routed_voice(&self) -> bool {
+        matches!(self.status, PlaybackStatus::Playing | PlaybackStatus::Seeking)
+            && self.voices.iter().any(|voice| routes_mic(voice.routing))
+    }
+
     /// Remaining PTT delay in milliseconds before mic injection starts for mic-routed voices.
     pub fn ptt_delay_remaining_ms(&self) -> u32 {
         if self.status == PlaybackStatus::Stopped {
