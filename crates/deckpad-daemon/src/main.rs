@@ -125,6 +125,19 @@ fn main() -> Result<()> {
         .map(|dir| dir.join("recordings"));
     state.recorder_use_hardware = true;
 
+    // Attach the live Stream Deck .sdPlugin WebSocket host.
+    match deckpad_daemon::plugin_bridge::LivePluginRuntime::start_default() {
+        Ok(runtime) => {
+            let port = runtime.port();
+            let count = deckpad_daemon::plugin_bridge::PluginRuntime::list_plugins(&runtime).len();
+            state.set_plugin_runtime(Box::new(runtime));
+            info!(port, plugins = count, "Stream Deck .sdPlugin WebSocket host started");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to start Stream Deck .sdPlugin WebSocket host");
+        }
+    }
+
     // Install the platform PTT driver (inert unless a PTT key is configured).
     if is_platform_ptt_supported() {
         state.set_ptt_driver(default_ptt_driver());

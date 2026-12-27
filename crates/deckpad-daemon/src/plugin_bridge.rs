@@ -5,8 +5,74 @@
 //! daemon execution and IPC dispatch testable with [`MockPluginRuntime`].
 
 use deckpad_core::ipc::{IpcPluginInfo, IpcPluginKeyState};
+use deckpad_streamdeck::PluginHost;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Live [`PluginRuntime`] backed by [`deckpad_streamdeck::PluginHost`] (localhost WebSocket SDK v2/v3).
+pub struct LivePluginRuntime {
+    host: PluginHost,
+}
+
+impl LivePluginRuntime {
+    pub fn start_default() -> Result<Self, String> {
+        let host = PluginHost::new().map_err(|err| err.to_string())?;
+        Ok(Self { host })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.host.port()
+    }
+}
+
+impl PluginRuntime for LivePluginRuntime {
+    fn list_plugins(&self) -> Vec<IpcPluginInfo> {
+        self.host.list_plugins()
+    }
+
+    fn rescan_plugins(&mut self) -> Result<Vec<IpcPluginInfo>, String> {
+        Ok(self.host.rescan_plugins())
+    }
+
+    fn install_plugin(&mut self, source_path: &Path) -> Result<IpcPluginInfo, String> {
+        self.host
+            .install_plugin(source_path)
+            .map_err(|err| err.to_string())
+    }
+
+    fn start_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.host
+            .start_plugin(plugin_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn stop_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.host
+            .stop_plugin(plugin_id)
+            .map_err(|err| err.to_string())
+    }
+
+    fn trigger_action(
+        &mut self,
+        action_uuid: &str,
+        context: &str,
+        settings: serde_json::Value,
+        is_key_up: bool,
+    ) -> Result<(), String> {
+        let res = if is_key_up {
+            self.host
+                .send_key_up(action_uuid, context, "deckpad", 0, 0, settings, 0)
+        } else {
+            self.host
+                .send_key_down(action_uuid, context, "deckpad", 0, 0, settings, 0)
+        };
+        res.map_err(|err| err.to_string())
+    }
+
+    fn key_states(&self) -> Vec<IpcPluginKeyState> {
+        self.host.plugin_key_states()
+    }
+}
 
 /// Runtime interface for managing installed Stream Deck `.sdPlugin` bundles and dispatching actions.
 pub trait PluginRuntime: Send + Sync {
