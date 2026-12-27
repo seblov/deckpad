@@ -11,3 +11,6 @@ deckpad-win-apo = { path = "../deckpad-win-apo" }
 thiserror.workspace = true
 cpal = "0.18"
 symphonia = { version = "0.6", features = ["mp3", "pcm", "wav", "flac", "ogg", "vorbis", "aac", "isomp4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = "0.8"

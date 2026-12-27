@@ -6,7 +6,10 @@ pub mod backend;
 pub mod cpal_backend;
 pub mod decoder;
 pub mod dsp;
+#[cfg(target_os = "linux")]
+pub mod linux_pipewire;
 pub mod loudness;
+pub mod pipewire_graph;
 pub mod playback;
 
 pub use apo_sink::{
@@ -17,6 +20,17 @@ pub use apo_sink::{
 };
 pub use backend::{AudioBackend, AudioDeviceInfo, AudioError, DeviceKind, StubBackend, default_backend};
 pub use cpal_backend::CpalBackend;
+#[cfg(target_os = "linux")]
+pub use linux_pipewire::PipeWireBackend;
+pub use pipewire_graph::{
+    AudioFormatSpec, ChannelPosition, DECKPAD_CAPTURE_STREAM_NAME, DECKPAD_INJECT_STREAM_NAME,
+    DECKPAD_VIRTUAL_MIC_DESCRIPTION, DECKPAD_VIRTUAL_MIC_MEDIA_CLASS,
+    DECKPAD_VIRTUAL_MIC_NODE_NAME, DesiredLink, FormatCapabilities, GraphLink, GraphNode,
+    GraphPort, LinkPlan, OverrunPolicy, PcmRingBuffer, PipeWireGraph, PipeWireNodeConfig,
+    PipeWireNodeProperties, PipeWireSampleFormat, PipeWireSession, PortDirection, RingBufferStats,
+    SessionState, StreamState, TeardownPlan, VirtualMicBridge, decode_pw_bytes_to_f32,
+    encode_f32_to_pw_bytes, negotiate_format,
+};
 pub use decoder::{
     DecodedAudio, convert_channels_interleaved, decode_file, extract_waveform_peaks,
     resample_interleaved,

@@ -604,18 +604,25 @@ mod tests {
     #[test]
     fn default_backend_prefers_cpal_when_host_available() {
         let backend = crate::default_backend();
-        if <cpal::Host as cpal::traits::HostTrait>::is_available() {
-            assert!(
-                backend.name().starts_with("cpal"),
-                "backend = {}",
-                backend.name()
-            );
-        } else {
-            assert!(
-                backend.name().ends_with("(stub)"),
-                "backend = {}",
-                backend.name()
-            );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(backend.name(), "linux-pipewire");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if <cpal::Host as cpal::traits::HostTrait>::is_available() {
+                assert!(
+                    backend.name().starts_with("cpal"),
+                    "backend = {}",
+                    backend.name()
+                );
+            } else {
+                assert!(
+                    backend.name().ends_with("(stub)"),
+                    "backend = {}",
+                    backend.name()
+                );
+            }
         }
     }
 }

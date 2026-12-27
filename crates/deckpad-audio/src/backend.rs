@@ -82,11 +82,21 @@ impl AudioBackend for StubBackend {
     }
 }
 
-/// Returns the default platform audio backend, preferring CPAL when an OS audio host is available.
+/// Returns the default platform audio backend.
+///
+/// - Linux: native PipeWire virtual microphone (`DeckPad Mic`) backend.
+/// - Windows / macOS: CPAL when an OS audio host is available, otherwise `StubBackend`.
 pub fn default_backend() -> Box<dyn AudioBackend> {
-    if <cpal::Host as cpal::traits::HostTrait>::is_available() {
-        Box::new(crate::cpal_backend::CpalBackend::new())
-    } else {
-        Box::new(StubBackend::default())
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(crate::linux_pipewire::PipeWireBackend::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if <cpal::Host as cpal::traits::HostTrait>::is_available() {
+            Box::new(crate::cpal_backend::CpalBackend::new())
+        } else {
+            Box::new(StubBackend::default())
+        }
     }
 }
