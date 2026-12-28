@@ -175,10 +175,13 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
             r"MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{clean_guid}"
         );
         let fx_path = format!(r"{parent_path}\FxProperties");
+        let props_path = format!(r"{parent_path}\Properties");
         win_reg_acl::grant_admins_full_control(&parent_path)?;
-        // FxProperties may not exist yet on some virtual mics; ignore ERROR_FILE_NOT_FOUND
-        // because granting Administrators full control on the parent allows creating it.
+        // FxProperties and Properties are both TrustedInstaller-owned; grant Admins
+        // full control on both so install_endpoint_fx can write FxProperties and
+        // clear PKEY_AudioEndpoint_Disable_SysFx in Properties.
         win_reg_acl::grant_admins_full_control_if_exists(&fx_path)?;
+        win_reg_acl::grant_admins_full_control_if_exists(&props_path)?;
         Ok(())
     }
 
