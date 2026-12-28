@@ -298,7 +298,8 @@ fn set_audio_devices(
         return Ok(());
     };
     let input_changed = state.config.audio.input_device != input_device;
-    let candidate_sink = if input_changed {
+    let should_reprobe_mic = input_changed || !state.mic_injection_mode().is_apo();
+    let candidate_sink = if should_reprobe_mic {
         let (sample_rate, channels) = {
             let engine = state
                 .playback_engine

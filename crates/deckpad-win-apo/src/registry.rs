@@ -44,6 +44,8 @@ pub const PKEY_AUDIOENDPOINT_GUID: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e
 pub const PKEY_AUDIOENDPOINT_DISABLE_SYSFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 
 pub const AUDIO_SIGNALPROCESSINGMODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+pub const AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS: &str =
+    "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
 pub const AUDIO_SIGNALPROCESSINGMODE_RAW: &str = "{9E90EA20-B493-4FD1-A1A8-7E1361A956CF}";
 
 const BACKUP_ENDPOINT_GUID: &str = "EndpointGuid";
@@ -306,7 +308,11 @@ impl ApoRegistrationSpec {
             set(
                 &fx_key,
                 modes_pkey,
-                RegValue::MultiSz(vec![AUDIO_SIGNALPROCESSINGMODE_DEFAULT.to_string()]),
+                RegValue::MultiSz(vec![
+                    AUDIO_SIGNALPROCESSINGMODE_DEFAULT.to_string(),
+                    AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS.to_string(),
+                    AUDIO_SIGNALPROCESSINGMODE_RAW.to_string(),
+                ]),
             ),
             set(
                 &properties_key,
@@ -1282,7 +1288,9 @@ mod tests {
             assert_eq!(
                 find_set(&plan.apply_ops, fx_key, modes_pkey),
                 Some(&RegValue::MultiSz(vec![
-                    AUDIO_SIGNALPROCESSINGMODE_DEFAULT.to_string()
+                    AUDIO_SIGNALPROCESSINGMODE_DEFAULT.to_string(),
+                    AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS.to_string(),
+                    AUDIO_SIGNALPROCESSINGMODE_RAW.to_string(),
                 ]))
             );
         }
@@ -1379,7 +1387,9 @@ mod tests {
                 PKEY_SFX_PROCESSING_MODES_SUPPORTED_FOR_STREAMING
             ),
             Some(&RegValue::MultiSz(vec![
-                AUDIO_SIGNALPROCESSINGMODE_DEFAULT.into()
+                AUDIO_SIGNALPROCESSINGMODE_DEFAULT.into(),
+                AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS.into(),
+                AUDIO_SIGNALPROCESSINGMODE_RAW.into(),
             ]))
         );
         assert_eq!(

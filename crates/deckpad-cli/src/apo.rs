@@ -50,10 +50,12 @@ pub fn run_apo_command(cmd: ApoCommand) -> Result<()> {
 mod windows_apo {
     use super::*;
     use deckpad_win_apo::registry::{
-        ApoRegistrationSpec, FxMode, WindowsRegistry, install_endpoint_fx,
+        ApoRegistrationSpec, FxMode, RegValue, RegistryStore, WindowsRegistry, install_endpoint_fx,
         is_apo_registered_on_system, read_endpoint_fx_snapshot, register_apo, restore_endpoint_fx,
         unregister_apo,
     };
+    const WINDOWS_AUDIO_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio";
+    const DISABLE_PROTECTED_AUDIO_DG: &str = "DisableProtectedAudioDG";
     use deckpad_win_apo::DECKPAD_APO_CLSID;
     use std::process::Command;
 
@@ -554,6 +556,17 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
             println!("Attached DeckPad APO to {} ({})", ep.name, ep.guid);
         }
 
+        // Allow Windows `audiodg.exe` to load unsigned user-mode APO DLLs.
+        reg.set_value(
+            WINDOWS_AUDIO_KEY,
+            DISABLE_PROTECTED_AUDIO_DG,
+            &RegValue::Dword(1),
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("failed to set DisableProtectedAudioDG=1 (run as Administrator): {err}")
+        })?;
+        println!("Enabled DisableProtectedAudioDG=1 for unsigned APO loading.");
+
         if !no_restart_audio {
             println!("Restarting Windows Audio service (Audiosrv)...");
             restart_windows_audio()?;
@@ -587,6 +600,7 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
         unregister_apo(&mut reg, &spec)
             .map_err(|err| anyhow::anyhow!("COM/APO unregistration failed (run as Administrator): {err}"))?;
         println!("Unregistered DeckPad APO COM server.");
+        let _ = reg.delete_value(WINDOWS_AUDIO_KEY, DISABLE_PROTECTED_AUDIO_DG);
 
         if !no_restart_audio {
             println!("Restarting Windows Audio service (Audiosrv)...");
