@@ -643,7 +643,15 @@ impl DeckPadApp {
         {
             let cli = resolve_cli_binary();
             let cli_str = cli.to_string_lossy().replace('\'', "''");
-            let mut arg_list = vec!["'apo'".to_string(), "'install'".to_string()];
+            let log_path = std::env::temp_dir().join(format!(
+                "deckpad-apo-install-{}.log",
+                uuid::Uuid::new_v4()
+            ));
+            let log_str = log_path.to_string_lossy().replace('"', "\\\"");
+
+            // Pass a single properly-quoted argument string so device names containing
+            // spaces or parentheses like "Microphone (NVIDIA Broadcast)" are never split.
+            let mut arg_str = format!("apo install --log-file \"{log_str}\"");
             if let Some(dev) = self
                 .config
                 .audio
@@ -652,41 +660,45 @@ impl DeckPadApp {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                arg_list.push("'--device'".to_string());
-                arg_list.push(format!("'{}'", dev.replace('\'', "''")));
+                let escaped_dev = dev.replace('"', "\\\"");
+                arg_str.push_str(&format!(" --device \"{escaped_dev}\""));
             }
+            let ps_arg = arg_str.replace('\'', "''");
             let ps = format!(
-                "Start-Process -FilePath '{}' -ArgumentList @({}) -Verb RunAs -Wait",
-                cli_str,
-                arg_list.join(",")
+                "$p = Start-Process -FilePath '{cli_str}' -ArgumentList '{ps_arg}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
             );
             let mut cmd = Command::new("powershell.exe");
             cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
-            match cmd.status() {
+            let run_result = cmd.status();
+            let log_output = std::fs::read_to_string(&log_path).ok();
+            let _ = std::fs::remove_file(&log_path);
+
+            let message = match run_result {
                 Ok(status) if status.success() => {
                     if self.is_windows_apo_installed() {
                         self.apply_audio_devices();
-                        self.settings_status =
-                            "Windows Mic Injection (APO) installed! Restart Discord/voice apps if already open."
-                                .into();
+                        "Windows Mic Injection (APO) installed! Restart Discord/voice apps if already open."
+                            .to_string()
+                    } else if let Some(log) = log_output.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("Could not install Mic Injection: {log}")
                     } else {
-                        self.settings_status =
-                            "Could not verify Windows Mic Injection (APO) installation (UAC cancelled or failed)."
-                                .into();
+                        "Could not verify Windows Mic Injection (APO) installation.".to_string()
                     }
                 }
                 Ok(_) => {
-                    self.settings_status =
+                    if let Some(log) = log_output.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("Could not install Mic Injection: {log}")
+                    } else {
                         "Could not install Windows Mic Injection (APO) — UAC prompt was cancelled or failed."
-                            .into();
+                            .to_string()
+                    }
                 }
-                Err(err) => {
-                    self.settings_status =
-                        format!("Could not launch elevated APO installer: {err}");
-                }
-            }
+                Err(err) => format!("Could not launch elevated APO installer: {err}"),
+            };
+            self.settings_status = message.clone();
+            self.notice = message;
         }
         #[cfg(not(windows))]
         {
@@ -701,30 +713,42 @@ impl DeckPadApp {
         {
             let cli = resolve_cli_binary();
             let cli_str = cli.to_string_lossy().replace('\'', "''");
+            let log_path = std::env::temp_dir().join(format!(
+                "deckpad-apo-uninstall-{}.log",
+                uuid::Uuid::new_v4()
+            ));
+            let log_str = log_path.to_string_lossy().replace('"', "\\\"");
+            let arg_str = format!("apo uninstall --log-file \"{log_str}\"");
+            let ps_arg = arg_str.replace('\'', "''");
             let ps = format!(
-                "Start-Process -FilePath '{cli_str}' -ArgumentList @('apo','uninstall') -Verb RunAs -Wait"
+                "$p = Start-Process -FilePath '{cli_str}' -ArgumentList '{ps_arg}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
             );
             let mut cmd = Command::new("powershell.exe");
             cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
-            match cmd.status() {
+            let run_result = cmd.status();
+            let log_output = std::fs::read_to_string(&log_path).ok();
+            let _ = std::fs::remove_file(&log_path);
+
+            let message = match run_result {
                 Ok(status) if status.success() => {
                     self.apply_audio_devices();
-                    self.settings_status =
-                        "Windows Mic Injection (APO) uninstalled and original audio FX restored."
-                            .into();
+                    "Windows Mic Injection (APO) uninstalled and original audio FX restored."
+                        .to_string()
                 }
                 Ok(_) => {
-                    self.settings_status =
+                    if let Some(log) = log_output.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("Could not uninstall Mic Injection: {log}")
+                    } else {
                         "Could not uninstall Windows Mic Injection (APO) — UAC cancelled or failed."
-                            .into();
+                            .to_string()
+                    }
                 }
-                Err(err) => {
-                    self.settings_status =
-                        format!("Could not launch elevated APO uninstaller: {err}");
-                }
-            }
+                Err(err) => format!("Could not launch elevated APO uninstaller: {err}"),
+            };
+            self.settings_status = message.clone();
+            self.notice = message;
         }
         #[cfg(not(windows))]
         {

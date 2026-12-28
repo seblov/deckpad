@@ -19,12 +19,18 @@ pub enum ApoCommand {
         /// Skip restarting the Windows Audio service (`Audiosrv`) after modifying registry keys.
         #[arg(long)]
         no_restart_audio: bool,
+        /// Optional file path to write status/error output (used by elevated GUI launches).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     /// Restore original microphone `FxProperties`, unregister `deckpad_win_apo.dll`, and restart Windows Audio (requires Administrator).
     Uninstall {
         /// Skip restarting the Windows Audio service (`Audiosrv`) after modifying registry keys.
         #[arg(long)]
         no_restart_audio: bool,
+        /// Optional file path to write status/error output (used by elevated GUI launches).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
 }
 
@@ -64,8 +70,32 @@ mod windows_apo {
                 dll,
                 device,
                 no_restart_audio,
-            } => install(dll, device, no_restart_audio),
-            ApoCommand::Uninstall { no_restart_audio } => uninstall(no_restart_audio),
+                log_file,
+            } => {
+                let res = install(dll, device, no_restart_audio);
+                if let Some(path) = log_file {
+                    let msg = match &res {
+                        Ok(summary) => format!("OK: {summary}\n"),
+                        Err(err) => format!("ERROR: {err:#}\n"),
+                    };
+                    let _ = std::fs::write(path, msg);
+                }
+                res.map(|_| ())
+            }
+            ApoCommand::Uninstall {
+                no_restart_audio,
+                log_file,
+            } => {
+                let res = uninstall(no_restart_audio);
+                if let Some(path) = log_file {
+                    let msg = match &res {
+                        Ok(summary) => format!("OK: {summary}\n"),
+                        Err(err) => format!("ERROR: {err:#}\n"),
+                    };
+                    let _ = std::fs::write(path, msg);
+                }
+                res.map(|_| ())
+            }
         }
     }
 
@@ -242,7 +272,7 @@ $key.Close()
         dll_override: Option<PathBuf>,
         device_filter: Option<String>,
         no_restart_audio: bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let dll = resolve_apo_dll(dll_override)?;
         let dll_str = dll.to_string_lossy().into_owned();
         let spec = ApoRegistrationSpec::new(dll_str.clone());
@@ -285,10 +315,15 @@ $key.Close()
             restart_windows_audio()?;
             println!("Windows Audio restarted. DeckPad mic injection is ready.");
         }
-        Ok(())
+        let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        Ok(format!(
+            "Installed DeckPad APO on {} endpoint(s): {}",
+            targets.len(),
+            names.join(", ")
+        ))
     }
 
-    fn uninstall(no_restart_audio: bool) -> Result<()> {
+    fn uninstall(no_restart_audio: bool) -> Result<String> {
         let spec = ApoRegistrationSpec::new("");
         let mut reg = WindowsRegistry;
         for ep in list_active_capture_endpoints() {
@@ -314,7 +349,7 @@ $key.Close()
             restart_windows_audio()?;
             println!("Windows Audio restarted.");
         }
-        Ok(())
+        Ok("Uninstalled DeckPad APO and restored original audio FX.".into())
     }
 
     #[allow(dead_code)]

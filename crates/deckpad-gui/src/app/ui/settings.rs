@@ -248,6 +248,17 @@ impl DeckPadApp {
                 ui,
                 "Attaches DeckPad's audio driver (APO) to your selected microphone (or all active microphones when System default is selected) and restarts Windows Audio.",
             );
+            if !self.settings_status.is_empty()
+                && self.settings_status.contains("Mic Injection")
+            {
+                ui.add_space(4.0);
+                let is_err = self.settings_status.starts_with("Could not");
+                ui.label(
+                    RichText::new(&self.settings_status)
+                        .small()
+                        .color(if is_err { colors::ERROR } else { colors::CONNECTED }),
+                );
+            }
         }
     }
 
