@@ -352,6 +352,7 @@ pub struct DeckPadApp {
     pub inspector_plugin_settings_error: Option<String>,
     pub inspector_page_name: String,
     inspector_page_synced: Option<(String, usize)>,
+    pub action_catalog_search: String,
     pub plugin_panel: PluginPanelState,
     pub notice: String,
     pub active_tab: ViewTab,
@@ -525,6 +526,7 @@ impl DeckPadApp {
             inspector_plugin_settings_error: None,
             inspector_page_name: String::new(),
             inspector_page_synced: None,
+            action_catalog_search: String::new(),
             plugin_panel: PluginPanelState::new(),
             notice: String::new(),
             active_tab: ViewTab::Soundboard,
@@ -1560,6 +1562,13 @@ impl DeckPadApp {
     }
 
     /// Press a key on the selected deck: local action for virtual, daemon trigger for hardware.
+    /// Select a key on the active deck for inspection/editing without firing its action.
+    pub fn select_deck_key(&mut self, key_index: usize) {
+        self.selected_key = Some(key_index);
+        self.selected_dial = None;
+        self.inspector_synced = None;
+    }
+
     pub fn press_selected_deck_key(&mut self, key_index: usize) {
         let Some(deck) = self.selected_physical_deck_info().cloned() else {
             self.press_deck_key(key_index);

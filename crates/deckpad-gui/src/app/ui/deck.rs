@@ -17,6 +17,46 @@ use eframe::egui::{
 };
 use std::time::Instant;
 
+fn format_action_inspector_header(action: &DeckAction) -> String {
+    match action {
+        DeckAction::PlaySound { .. } => "Soundboard: Play Sound".into(),
+        DeckAction::StopAll => "Soundboard: Stop All".into(),
+        DeckAction::TogglePause => "Soundboard: Pause / Resume".into(),
+        DeckAction::ToggleMicMute => "Soundboard: Toggle Mic Mute".into(),
+        DeckAction::SetRouting(_) => "Soundboard: Set Routing".into(),
+        DeckAction::SelectCategory(_) => "Soundboard: Select Category".into(),
+        DeckAction::AdjustVolume { delta_db } => {
+            if *delta_db >= 0.0 {
+                format!("Soundboard: Volume +{delta_db:.0} dB")
+            } else {
+                format!("Soundboard: Volume {delta_db:.0} dB")
+            }
+        }
+        DeckAction::MultiAction { .. } => "Multi Action".into(),
+        DeckAction::MultiActionSwitch { .. } => "Multi Action: Switch".into(),
+        DeckAction::RandomAction { .. } => "Multi Action: Random".into(),
+        DeckAction::Delay { .. } => "Multi Action: Delay".into(),
+        DeckAction::SwitchPage { .. } => "Navigation: Switch Page".into(),
+        DeckAction::OpenFolder { .. } => "Navigation: Folder".into(),
+        DeckAction::NavigateBack => "Navigation: Back".into(),
+        DeckAction::SetBrightness { .. } => "Stream Deck: Brightness".into(),
+        DeckAction::SleepDeck => "Stream Deck: Sleep".into(),
+        DeckAction::RunCommand { .. } => "System: Open App / File".into(),
+        DeckAction::OpenUrl { .. } => "System: Website".into(),
+        DeckAction::SendHotkey { .. } => "System: Hotkey".into(),
+        DeckAction::TypeText { .. } => "System: Type Text".into(),
+        DeckAction::MediaControl(_) => "System: Media Control".into(),
+        DeckAction::Obs(action) => match action {
+            ObsAction::SwitchScene { .. } => "OBS Studio: Switch Scene".into(),
+            ObsAction::ToggleSource { .. } => "OBS Studio: Toggle Source".into(),
+            ObsAction::ToggleMute { .. } => "OBS Studio: Toggle Mute".into(),
+            ObsAction::ToggleRecord => "OBS Studio: Toggle Record".into(),
+            ObsAction::ToggleStream => "OBS Studio: Toggle Stream".into(),
+        },
+        DeckAction::PluginAction { name, .. } => format!("Plugin: {name}"),
+    }
+}
+
 fn physical_deck_option_label(deck: &PhysicalDeckInfo) -> String {
     let keys = usize::from(deck.rows) * usize::from(deck.cols);
     match deck
@@ -44,6 +84,23 @@ fn contrast_text(background: Color32) -> Color32 {
 
 impl DeckPadApp {
     pub(super) fn ui_stream_deck(&mut self, ui: &mut egui::Ui) {
+        let catalog = egui::Panel::right("action_catalog_sidebar")
+            .default_size(270.0)
+            .size_range(220.0..=420.0)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(colors::RAISED)
+                    .inner_margin(Margin::symmetric(12, 12)),
+            )
+            .show(ui, |ui| self.ui_action_catalog_sidebar(ui));
+        ui.painter().vline(
+            catalog.response.rect.left() + 0.5,
+            catalog.response.rect.y_range(),
+            Stroke::new(1.0, colors::HAIRLINE),
+        );
+
         let header = egui::Panel::top("stream_deck_header")
             .show_separator_line(false)
             .frame(
@@ -58,18 +115,24 @@ impl DeckPadApp {
             Stroke::new(1.0, colors::HAIRLINE),
         );
 
-        let inspector = egui::Panel::right("key_inspector")
-            .default_size(theme::INSPECTOR_WIDTH)
-            .size_range(280.0..=720.0)
+        let inspector = egui::Panel::bottom("property_inspector_panel")
+            .default_size(256.0)
+            .size_range(190.0..=440.0)
             .resizable(true)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(colors::PAGE)
+                    .fill(colors::RAISED)
                     .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
-                if let Some(dial_index) = self.selected_dial
+                if self.plugin_panel.open {
+                    let connected = self.ipc.is_connected();
+                    let selected_key = self.selected_key;
+                    if let Some(action) = self.plugin_panel.ui(ui, connected, selected_key) {
+                        self.handle_plugin_panel_action(action);
+                    }
+                } else if let Some(dial_index) = self.selected_dial
                     && self.selected_deck_has_dials()
                 {
                     self.ui_dial_inspector(ui, dial_index);
@@ -77,37 +140,11 @@ impl DeckPadApp {
                     self.ui_key_inspector(ui);
                 }
             });
-        ui.painter().vline(
-            inspector.response.rect.left() + 0.5,
-            inspector.response.rect.y_range(),
+        ui.painter().hline(
+            inspector.response.rect.x_range(),
+            inspector.response.rect.top() + 0.5,
             Stroke::new(1.0, colors::HAIRLINE),
         );
-
-        if self.plugin_panel.open {
-            let mut emitted = None;
-            let connected = self.ipc.is_connected();
-            let selected_key = self.selected_key;
-            let catalog = egui::Panel::bottom("plugin_catalog_panel")
-                .exact_size(240.0)
-                .resizable(true)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(colors::PAGE)
-                        .inner_margin(Margin::symmetric(16, 10)),
-                )
-                .show(ui, |ui| {
-                    emitted = self.plugin_panel.ui(ui, connected, selected_key);
-                });
-            ui.painter().hline(
-                catalog.response.rect.x_range(),
-                catalog.response.rect.top() + 0.5,
-                Stroke::new(1.0, colors::HAIRLINE),
-            );
-            if let Some(action) = emitted {
-                self.handle_plugin_panel_action(action);
-            }
-        }
 
         egui::CentralPanel::default()
             .frame(
@@ -615,7 +652,7 @@ impl DeckPadApp {
         if let Some(page_index) = double_clicked_page {
             self.select_deck_page(page_index);
         } else if let Some(key_index) = clicked {
-            self.press_selected_deck_key(key_index);
+            self.select_deck_key(key_index);
         }
     }
 
@@ -890,253 +927,700 @@ impl DeckPadApp {
             });
     }
 
-    fn ui_key_inspector(&mut self, ui: &mut egui::Ui) {
+    fn ui_action_catalog_sidebar(&mut self, ui: &mut egui::Ui) {
+        let width = (ui.available_width() - 2.0).max(160.0);
+        ui.horizontal(|ui| {
+            section_heading(ui, "Actions");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(key_idx) = self.selected_key {
+                    ui.label(
+                        RichText::new(format!("Key {}", key_idx + 1))
+                            .small()
+                            .color(colors::TEXT_SECONDARY),
+                    );
+                }
+            });
+        });
+        ui.add_space(6.0);
+        theme::text_input(
+            ui,
+            &mut self.action_catalog_search,
+            "Search actions…",
+            width,
+        );
+        ui.add_space(8.0);
+
+        let query = self.action_catalog_search.trim().to_ascii_lowercase();
+        let active_page = self.current_page_index();
+        let page_count = self.page_names().len();
+        let first_sound_id = self.sound_ids.first().copied();
+        let selected_key = self.selected_key;
+
+        enum CatalogPick {
+            Action(DeckAction),
+            CreateFolder,
+            PlaySound,
+            PluginAction {
+                action_uuid: String,
+                title: String,
+            },
+        }
+        let mut picked: Option<CatalogPick> = None;
+
+        let categories: Vec<(&str, Vec<(&str, &str, CatalogPick)>)> = vec![
+            (
+                "Multi Action",
+                vec![
+                    (
+                        "»",
+                        "Multi Action",
+                        CatalogPick::Action(DeckAction::MultiAction {
+                            actions: Vec::new(),
+                        }),
+                    ),
+                    (
+                        "⇄",
+                        "Multi Action Switch",
+                        CatalogPick::Action(DeckAction::MultiActionSwitch {
+                            state_a: Vec::new(),
+                            state_b: Vec::new(),
+                        }),
+                    ),
+                    (
+                        "⚄",
+                        "Random Action",
+                        CatalogPick::Action(DeckAction::RandomAction {
+                            actions: Vec::new(),
+                        }),
+                    ),
+                    (
+                        "⏱",
+                        "Delay",
+                        CatalogPick::Action(DeckAction::Delay { millis: 250 }),
+                    ),
+                ],
+            ),
+            (
+                "Navigation",
+                vec![
+                    ("📁", "Create Folder", CatalogPick::CreateFolder),
+                    (
+                        "↗",
+                        "Switch Page",
+                        CatalogPick::Action(DeckAction::SwitchPage {
+                            page_index: if active_page + 1 < page_count {
+                                active_page + 1
+                            } else {
+                                0
+                            },
+                        }),
+                    ),
+                    (
+                        "◀",
+                        "Previous Page",
+                        CatalogPick::Action(DeckAction::SwitchPage {
+                            page_index: active_page.saturating_sub(1),
+                        }),
+                    ),
+                    (
+                        "▶",
+                        "Next Page",
+                        CatalogPick::Action(DeckAction::SwitchPage {
+                            page_index: (active_page + 1).min(page_count.saturating_sub(1)),
+                        }),
+                    ),
+                    (
+                        "↩",
+                        "Navigate Back",
+                        CatalogPick::Action(DeckAction::NavigateBack),
+                    ),
+                ],
+            ),
+            (
+                "Soundboard",
+                vec![
+                    ("▶", "Play Sound", CatalogPick::PlaySound),
+                    ("■", "Stop All", CatalogPick::Action(DeckAction::StopAll)),
+                    (
+                        "⏯",
+                        "Pause / Resume",
+                        CatalogPick::Action(DeckAction::TogglePause),
+                    ),
+                    (
+                        "🎙",
+                        "Toggle Mic Mute",
+                        CatalogPick::Action(DeckAction::ToggleMicMute),
+                    ),
+                    (
+                        "🔀",
+                        "Mic + Speakers",
+                        CatalogPick::Action(DeckAction::SetRouting(RoutingTarget::MicAndSpeakers)),
+                    ),
+                    (
+                        "🔊",
+                        "Volume +3 dB",
+                        CatalogPick::Action(DeckAction::AdjustVolume { delta_db: 3.0 }),
+                    ),
+                    (
+                        "🔉",
+                        "Volume -3 dB",
+                        CatalogPick::Action(DeckAction::AdjustVolume { delta_db: -3.0 }),
+                    ),
+                ],
+            ),
+            (
+                "Stream Deck",
+                vec![
+                    (
+                        "☀",
+                        "Brightness",
+                        CatalogPick::Action(DeckAction::SetBrightness { percent: 80 }),
+                    ),
+                    ("☾", "Sleep", CatalogPick::Action(DeckAction::SleepDeck)),
+                ],
+            ),
+            (
+                "System",
+                vec![
+                    (
+                        "🚀",
+                        "Open App / File",
+                        CatalogPick::Action(DeckAction::RunCommand {
+                            program: String::new(),
+                            args: Vec::new(),
+                        }),
+                    ),
+                    (
+                        "🌐",
+                        "Website",
+                        CatalogPick::Action(DeckAction::OpenUrl {
+                            url: "https://".into(),
+                        }),
+                    ),
+                    (
+                        "⌨",
+                        "Hotkey",
+                        CatalogPick::Action(DeckAction::SendHotkey {
+                            chord: String::new(),
+                        }),
+                    ),
+                    (
+                        "✎",
+                        "Type Text",
+                        CatalogPick::Action(DeckAction::TypeText {
+                            text: String::new(),
+                            press_enter: false,
+                        }),
+                    ),
+                    (
+                        "♫",
+                        "Media Control",
+                        CatalogPick::Action(DeckAction::MediaControl(MediaKey::PlayPause)),
+                    ),
+                ],
+            ),
+            (
+                "OBS Studio",
+                vec![
+                    (
+                        "🎬",
+                        "Switch Scene",
+                        CatalogPick::Action(DeckAction::Obs(ObsAction::SwitchScene {
+                            scene: String::new(),
+                        })),
+                    ),
+                    (
+                        "👁",
+                        "Toggle Source",
+                        CatalogPick::Action(DeckAction::Obs(ObsAction::ToggleSource {
+                            scene: String::new(),
+                            source: String::new(),
+                        })),
+                    ),
+                    (
+                        "🔇",
+                        "Toggle Mute",
+                        CatalogPick::Action(DeckAction::Obs(ObsAction::ToggleMute {
+                            input: String::new(),
+                        })),
+                    ),
+                    (
+                        "⏺",
+                        "Toggle Record",
+                        CatalogPick::Action(DeckAction::Obs(ObsAction::ToggleRecord)),
+                    ),
+                    (
+                        "📡",
+                        "Toggle Stream",
+                        CatalogPick::Action(DeckAction::Obs(ObsAction::ToggleStream)),
+                    ),
+                ],
+            ),
+        ];
+
         ScrollArea::vertical()
-            .id_salt("key_inspector_scroll")
+            .id_salt("action_catalog_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                section_heading(ui, "Key inspector");
-                ui.add_space(8.0);
-                let Some(key_index) = self.selected_key else {
-                    secondary_text(
-                        ui,
-                        "Select a key on the deck grid to edit its label, icon, color, and action.",
-                    );
-                    return;
-                };
-
-                let scope = self.inspector_scope();
-                if self.inspector_synced.as_ref() != Some(&(scope, key_index)) {
-                    self.sync_inspector_drafts(key_index);
-                }
-                let physical = !self.is_virtual_deck_selected();
-                let active_page = self.current_page_index();
-                let pages = self.page_names();
-                let sounds: Vec<(usize, String)> = self
-                    .list
-                    .sounds
-                    .iter()
-                    .enumerate()
-                    .map(|(index, sound)| (index, sound.title.clone()))
-                    .collect();
-
-                ui.label(
-                    RichText::new(format!("Key {}", key_index + 1))
-                        .font(theme::bold_font(13.0))
-                        .color(colors::TEXT),
-                );
-                if physical && !self.ipc.is_connected() {
-                    ui.add_space(4.0);
-                    secondary_text(
-                        ui,
-                        "Start the DeckPad engine to upload keys to the hardware deck.",
-                    );
-                }
-                ui.add_space(12.0);
-
-                if self.selected_key_for_page(key_index).is_none() {
-                    secondary_text(
-                        ui,
-                        "This key is unbound. Choose a sound or action to bind it.",
-                    );
-                    ui.add_space(12.0);
-                    field_label(ui, "Sound");
-                    ui.add_space(4.0);
-                    if let Some(sound_index) =
-                        sound_dropdown(ui, &sounds, self.inspector_sound, "inspector_sound")
-                    {
-                        self.bind_sound_to_key(key_index, Some(sound_index));
+                for (cat_idx, (category, items)) in categories.into_iter().enumerate() {
+                    let matching: Vec<(&str, &str, CatalogPick)> = items
+                        .into_iter()
+                        .filter(|(_, name, _)| {
+                            query.is_empty()
+                                || name.to_ascii_lowercase().contains(&query)
+                                || category.to_ascii_lowercase().contains(&query)
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        continue;
                     }
-                    ui.add_space(12.0);
-                    field_label(ui, "Action");
-                    ui.add_space(4.0);
-                    if let Some(action) = action_dropdown(ui, active_page, None, &pages) {
-                        self.set_key_action(key_index, action);
-                    }
-                    ui.add_space(12.0);
-                    if theme::button(ui, "Bind Selected Sound", ButtonKind::Secondary, true)
-                        .clicked()
-                    {
-                        let _ = self.bind_selected_sound_to_key(key_index);
-                    }
-                    if physical {
-                        ui.add_space(12.0);
-                        if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true)
-                            .clicked()
-                        {
-                            self.save_and_upload_selected_key();
+                    let default_open = cat_idx < 4 || !query.is_empty();
+                    egui::CollapsingHeader::new(
+                        RichText::new(category)
+                            .font(theme::bold_font(12.5))
+                            .color(colors::TEXT),
+                    )
+                    .id_salt(("catalog_cat", category))
+                    .default_open(default_open)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (glyph, name, pick) in matching {
+                            let row = ui.add_sized(
+                                [ui.available_width(), 26.0],
+                                egui::Button::new(
+                                    RichText::new(format!("  {glyph}   {name}"))
+                                        .size(12.5)
+                                        .color(colors::TEXT),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(theme::RADIUS)),
+                            );
+                            if row.hovered() {
+                                ui.painter().rect_filled(
+                                    row.rect,
+                                    CornerRadius::same(theme::RADIUS),
+                                    colors::INTERACTIVE,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(row.rect.left() + 8.0, row.rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    format!("{glyph}   {name}"),
+                                    FontId::proportional(12.5),
+                                    colors::TEXT,
+                                );
+                            }
+                            if row.clicked() {
+                                picked = Some(pick);
+                            }
                         }
+                    });
+                }
+
+                // Installed .sdPlugin actions
+                if !self.plugin_panel.plugins.is_empty() {
+                    let plugins_snapshot = self.plugin_panel.plugins.clone();
+                    for plugin in &plugins_snapshot {
+                        let matching_actions: Vec<_> = plugin
+                            .actions
+                            .iter()
+                            .filter(|act| {
+                                query.is_empty()
+                                    || act.name.to_ascii_lowercase().contains(&query)
+                                    || plugin.name.to_ascii_lowercase().contains(&query)
+                            })
+                            .collect();
+                        if matching_actions.is_empty() {
+                            continue;
+                        }
+                        egui::CollapsingHeader::new(
+                            RichText::new(&plugin.name)
+                                .font(theme::bold_font(12.5))
+                                .color(colors::TEXT),
+                        )
+                        .id_salt(("catalog_plugin", &plugin.id))
+                        .default_open(!query.is_empty())
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for act in matching_actions {
+                                let row = ui.add_sized(
+                                    [ui.available_width(), 26.0],
+                                    egui::Button::new(
+                                        RichText::new(format!("  🧩   {}", act.name))
+                                            .size(12.5)
+                                            .color(colors::TEXT),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(theme::RADIUS)),
+                                );
+                                if row.clicked() {
+                                    picked = Some(CatalogPick::PluginAction {
+                                        action_uuid: act.uuid.clone(),
+                                        title: act.name.clone(),
+                                    });
+                                }
+                            }
+                        });
                     }
-                    return;
                 }
+            });
 
-                field_label(ui, "Label");
-                ui.add_space(4.0);
-                let label_width = (ui.available_width() - 2.0).max(100.0);
-                let label_changed =
-                    theme::text_input(ui, &mut self.inspector_label, "Key label", label_width)
-                        .changed();
-                if label_changed {
-                    let label = self.inspector_label.clone();
-                    self.set_key_label(key_index, &label);
+        if let Some(pick) = picked {
+            let Some(key_index) = selected_key else {
+                self.notice = "Select a key on the deck grid first to assign an action.".into();
+                return;
+            };
+            match pick {
+                CatalogPick::CreateFolder => {
+                    self.add_deck_folder(None);
                 }
-                ui.add_space(12.0);
+                CatalogPick::PlaySound => {
+                    if let Some(sound_idx) =
+                        self.inspector_sound.or_else(|| first_sound_id.map(|_| 0))
+                    {
+                        self.bind_sound_to_key(key_index, Some(sound_idx));
+                    } else {
+                        self.notice =
+                            "Add a sound to your library first, then assign Play Sound.".into();
+                    }
+                }
+                CatalogPick::Action(action) => {
+                    self.set_key_action(key_index, action);
+                }
+                CatalogPick::PluginAction { action_uuid, title } => {
+                    self.set_key_action(
+                        key_index,
+                        DeckAction::PluginAction {
+                            uuid: action_uuid,
+                            name: title.clone(),
+                            settings: serde_json::json!({}),
+                        },
+                    );
+                    self.set_key_label(key_index, &title);
+                }
+            }
+        }
+    }
 
-                // Custom Key Icon Picker
-                field_label(ui, "Icon (PNG / JPEG / GIF)");
-                ui.add_space(4.0);
-                let current_icon = self
-                    .selected_key_for_page(key_index)
-                    .and_then(|k| k.visual.icon_path);
-                if let Some(path) = &current_icon {
-                    let fname = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("custom icon");
-                    secondary_text(ui, format!("Current: {fname}"));
-                    ui.add_space(4.0);
+    fn ui_key_inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(key_index) = self.selected_key else {
+            ui.centered_and_justified(|ui| {
+                secondary_text(
+                    ui,
+                    "Select a key on the deck grid to edit its title, icon, and action — or pick an action from the sidebar on the right.",
+                );
+            });
+            return;
+        };
+
+        let scope = self.inspector_scope();
+        if self.inspector_synced.as_ref() != Some(&(scope, key_index)) {
+            self.sync_inspector_drafts(key_index);
+        }
+        let physical = !self.is_virtual_deck_selected();
+        let active_page = self.current_page_index();
+        let pages = self.page_names();
+        let sounds: Vec<(usize, String)> = self
+            .list
+            .sounds
+            .iter()
+            .enumerate()
+            .map(|(index, sound)| (index, sound.title.clone()))
+            .collect();
+        let current_key = self.selected_key_for_page(key_index);
+
+        // Top header bar (Stream Deck Property Inspector style)
+        let header_title = match &current_key {
+            Some(binding) => format_action_inspector_header(&binding.action),
+            None => format!("Key {} · Unassigned", key_index + 1),
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&header_title)
+                    .font(theme::bold_font(13.0))
+                    .color(colors::TEXT),
+            );
+            ui.label(
+                RichText::new(format!("· Key {}", key_index + 1))
+                    .small()
+                    .color(colors::TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if current_key.is_some()
+                    && theme::button(ui, "Clear Key", ButtonKind::Destructive, true).clicked()
+                {
+                    let _ = self.clear_key(key_index);
                 }
+                if physical
+                    && theme::button(ui, "Save & Upload", ButtonKind::Primary, true).clicked()
+                {
+                    self.save_and_upload_selected_key();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, colors::HAIRLINE),
+        );
+        ui.add_space(10.0);
+
+        if current_key.is_none() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                secondary_text(
+                    ui,
+                    "This key is unassigned. Pick an action from the Actions sidebar on the right, or bind a sound:",
+                );
+                if let Some(sound_index) =
+                    sound_dropdown(ui, &sounds, self.inspector_sound, "inspector_sound")
+                {
+                    self.bind_sound_to_key(key_index, Some(sound_index));
+                }
+                if theme::button(ui, "Bind Selected Sound", ButtonKind::Secondary, true).clicked() {
+                    let _ = self.bind_selected_sound_to_key(key_index);
+                }
+            });
+            return;
+        }
+
+        let binding = current_key.unwrap();
+        let action_for_run = binding.action.clone();
+        let current_icon = binding.visual.icon_path.clone();
+        let preview_color = parse_hex_color(&self.inspector_color).unwrap_or_else(|| {
+            parse_hex_color(default_sound_color_hex(key_index)).unwrap_or(colors::INTERACTIVE)
+        });
+        let run_label = match &action_for_run {
+            DeckAction::PlaySound { .. } => "▶  Play Sound",
+            DeckAction::OpenFolder { .. } | DeckAction::SwitchPage { .. } => "📁  Open Folder",
+            DeckAction::NavigateBack => "↩  Go Back",
+            _ => "▶  Run Action",
+        };
+        let mut trigger_run = false;
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+
+            // Left column: Key Preview tile + Icon buttons + Run Action / Play Sound button
+            ui.vertical(|ui| {
+                ui.set_width(124.0);
+                let preview_size = Vec2::splat(88.0);
+                let (rect, _) = ui.allocate_exact_size(preview_size, Sense::hover());
+                let icon_tex = current_icon
+                    .as_deref()
+                    .and_then(|path| self.key_icon_texture(ui.ctx(), path));
+                {
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(10), preview_color);
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(10),
+                        Stroke::new(1.5, colors::HAIRLINE),
+                        StrokeKind::Inside,
+                    );
+                    if let Some(tex) = icon_tex {
+                        let inner = rect.shrink(4.0);
+                        painter.with_clip_rect(inner).image(
+                            tex.id(),
+                            inner,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        if !self.inspector_label.is_empty() {
+                            let strip = Rect::from_min_max(
+                                egui::pos2(rect.left(), rect.bottom() - 22.0),
+                                rect.max,
+                            );
+                            painter.rect_filled(
+                                strip,
+                                CornerRadius::same(8),
+                                Color32::from_black_alpha(180),
+                            );
+                            painter.text(
+                                strip.center(),
+                                Align2::CENTER_CENTER,
+                                truncate_label(&self.inspector_label, 11),
+                                FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    } else if !self.inspector_label.is_empty() {
+                        let lines = wrap_label(&self.inspector_label, 10);
+                        let line_h = 14.0;
+                        let start_y =
+                            rect.center().y - (lines.len() as f32 * line_h) / 2.0 + line_h / 2.0;
+                        let fg = contrast_text(preview_color);
+                        for (i, line) in lines.iter().enumerate() {
+                            painter.text(
+                                egui::pos2(rect.center().x, start_y + i as f32 * line_h),
+                                Align2::CENTER_CENTER,
+                                line,
+                                FontId::proportional(12.0),
+                                fg,
+                            );
+                        }
+                    } else {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            format!("{}", key_index + 1),
+                            FontId::proportional(16.0),
+                            colors::TEXT_SECONDARY,
+                        );
+                    }
+                }
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                    if theme::button(ui, "Choose Icon…", ButtonKind::Secondary, true).clicked() {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if theme::button(ui, "Icon…", ButtonKind::Secondary, true).clicked() {
                         self.choose_key_icon_dialog(key_index);
                     }
-                    if theme::button(ui, "Clear Icon", ButtonKind::Ghost, current_icon.is_some())
-                        .clicked()
+                    if current_icon.is_some()
+                        && theme::button(ui, "×", ButtonKind::Ghost, true)
+                            .on_hover_text("Clear icon")
+                            .clicked()
                     {
                         self.set_key_icon(key_index, None);
                     }
                 });
-                ui.add_space(12.0);
-
-                field_label(ui, "Color");
-                ui.add_space(4.0);
-                let preview = parse_hex_color(&self.inspector_color).unwrap_or_else(|| {
-                    parse_hex_color(default_sound_color_hex(key_index))
-                        .unwrap_or(colors::INTERACTIVE)
-                });
-                let mut color_changed = false;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (swatch_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(swatch_rect, CornerRadius::same(4), preview);
-                    ui.painter().rect_stroke(
-                        swatch_rect,
-                        CornerRadius::same(4),
-                        Stroke::new(1.0, colors::HAIRLINE),
-                        StrokeKind::Inside,
-                    );
-                    if theme::text_input(ui, &mut self.inspector_color, "RRGGBB", 88.0).changed() {
-                        color_changed = true;
-                    }
-                });
-                ui.add_space(6.0);
-                let mut palette_choice: Option<&'static str> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for hex in KEY_COLOR_PRESETS {
-                        let color = parse_hex_color(hex).unwrap_or(colors::INTERACTIVE);
-                        let (rect, response) =
-                            ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(4), color);
-                        let is_selected =
-                            normalize_hex(&self.inspector_color).as_deref() == Some(hex);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(4),
-                            Stroke::new(
-                                if is_selected { 1.5 } else { 1.0 },
-                                if is_selected {
-                                    colors::TEXT
-                                } else {
-                                    colors::HAIRLINE
-                                },
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        if response.clicked() {
-                            palette_choice = Some(hex);
-                        }
-                    }
-                });
-                if let Some(hex) = palette_choice {
-                    self.inspector_color = hex.to_string();
-                    color_changed = true;
-                }
-                if color_changed {
-                    let color = self.inspector_color.clone();
-                    self.set_key_color(key_index, &color);
-                }
-                ui.add_space(12.0);
-
-                field_label(ui, "Sound binding");
-                ui.add_space(4.0);
-                let selected_sound =
-                    match self.selected_key_for_page(key_index).map(|key| key.action) {
-                        Some(DeckAction::PlaySound { sound_id, .. }) => {
-                            self.sound_ids.iter().position(|id| *id == sound_id)
-                        }
-                        _ => None,
-                    };
-                if let Some(sound_index) =
-                    sound_dropdown(ui, &sounds, selected_sound, "inspector_sound")
-                {
-                    self.bind_sound_to_key(key_index, Some(sound_index));
-                    self.inspector_sound = Some(sound_index);
-                }
-
-                ui.add_space(12.0);
-                field_label(ui, "Action");
-                ui.add_space(4.0);
-                let current_action = self.selected_key_for_page(key_index).map(|key| key.action);
-                if let Some(action) =
-                    action_dropdown(ui, active_page, current_action.as_ref(), &pages)
-                {
-                    self.set_key_action(key_index, action);
-                }
-                if let Some(action) = self.selected_key_for_page(key_index).map(|key| key.action) {
-                    ui.add_space(8.0);
-                    let field_width = (ui.available_width() - 2.0).max(100.0);
-                    self.ui_action_inline_editor(ui, key_index, action, field_width);
-
-                    let folder_target = match self
-                        .selected_key_for_page(key_index)
-                        .map(|key| key.action)
-                    {
-                        Some(DeckAction::SwitchPage { page_index }) => Some(page_index),
-                        Some(DeckAction::OpenFolder { folder_id }) => {
-                            self.page_index_for_folder(folder_id)
-                        }
-                        _ => None,
-                    };
-                    if let Some(target) = folder_target {
-                        ui.add_space(8.0);
-                        if theme::button(ui, "Open Folder →", ButtonKind::Secondary, true).clicked()
-                        {
-                            self.select_deck_page(target);
-                        }
-                    }
-                }
-                ui.add_space(12.0);
-                if theme::button(ui, "Bind Selected Sound", ButtonKind::Secondary, true).clicked() {
-                    let _ = self.bind_selected_sound_to_key(key_index);
-                }
-                ui.add_space(6.0);
-                if theme::button(ui, "Clear Key", ButtonKind::Destructive, true).clicked() {
-                    let _ = self.clear_key(key_index);
-                }
-                if physical {
-                    ui.add_space(12.0);
-                    if theme::button(ui, "Save & Upload to Deck", ButtonKind::Primary, true)
-                        .clicked()
-                    {
-                        self.save_and_upload_selected_key();
-                    }
+                ui.add_space(8.0);
+                if theme::button(ui, run_label, ButtonKind::Primary, true).clicked() {
+                    trigger_run = true;
                 }
             });
+
+            // Right column: Scrollable Property Inspector form
+            ScrollArea::vertical()
+                .id_salt("key_inspector_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let field_width = (ui.available_width() - 120.0).clamp(180.0, 460.0);
+
+                    egui::Grid::new("property_inspector_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 8.0])
+                        .show(ui, |ui| {
+                            field_label(ui, "Title");
+                            if theme::text_input(
+                                ui,
+                                &mut self.inspector_label,
+                                "Key title",
+                                field_width,
+                            )
+                            .changed()
+                            {
+                                let label = self.inspector_label.clone();
+                                self.set_key_label(key_index, &label);
+                            }
+                            ui.end_row();
+
+                            field_label(ui, "Background");
+                            let mut color_changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                let (swatch_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    swatch_rect,
+                                    CornerRadius::same(4),
+                                    preview_color,
+                                );
+                                ui.painter().rect_stroke(
+                                    swatch_rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, colors::HAIRLINE),
+                                    StrokeKind::Inside,
+                                );
+                                if theme::text_input(
+                                    ui,
+                                    &mut self.inspector_color,
+                                    "000000",
+                                    76.0,
+                                )
+                                .changed()
+                                {
+                                    color_changed = true;
+                                }
+                                for hex in KEY_COLOR_PRESETS {
+                                    let c = parse_hex_color(hex).unwrap_or(colors::INTERACTIVE);
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(18.0, 18.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(r, CornerRadius::same(3), c);
+                                    let sel = normalize_hex(&self.inspector_color).as_deref()
+                                        == Some(hex);
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        CornerRadius::same(3),
+                                        Stroke::new(
+                                            if sel { 1.5 } else { 1.0 },
+                                            if sel { colors::TEXT } else { colors::HAIRLINE },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    if resp.clicked() {
+                                        self.inspector_color = hex.to_string();
+                                        color_changed = true;
+                                    }
+                                }
+                            });
+                            if color_changed {
+                                let color = self.inspector_color.clone();
+                                self.set_key_color(key_index, &color);
+                            }
+                            ui.end_row();
+
+                            if let DeckAction::PlaySound { sound_id, .. } = &action_for_run {
+                                field_label(ui, "Sound");
+                                let selected_sound =
+                                    self.sound_ids.iter().position(|id| id == sound_id);
+                                if let Some(sound_index) = sound_dropdown(
+                                    ui,
+                                    &sounds,
+                                    selected_sound,
+                                    "inspector_sound",
+                                ) {
+                                    self.bind_sound_to_key(key_index, Some(sound_index));
+                                    self.inspector_sound = Some(sound_index);
+                                }
+                                ui.end_row();
+                            }
+
+                            field_label(ui, "Action");
+                            if let Some(new_action) = action_dropdown(
+                                ui,
+                                active_page,
+                                Some(&action_for_run),
+                                &pages,
+                            ) {
+                                self.set_key_action(key_index, new_action);
+                            }
+                            ui.end_row();
+                        });
+
+                    if let Some(action) = self.selected_key_for_page(key_index).map(|k| k.action) {
+                        ui.add_space(8.0);
+                        self.ui_action_inline_editor(ui, key_index, action, field_width);
+                    }
+                });
+        });
+
+        if trigger_run {
+            let folder_target = match &action_for_run {
+                DeckAction::SwitchPage { page_index } => Some(*page_index),
+                DeckAction::OpenFolder { folder_id } => self.page_index_for_folder(*folder_id),
+                _ => None,
+            };
+            if let Some(target) = folder_target {
+                self.select_deck_page(target);
+            } else {
+                self.press_selected_deck_key(key_index);
+            }
+        }
     }
 
     fn ui_action_inline_editor(
