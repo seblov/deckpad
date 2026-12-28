@@ -33,16 +33,6 @@ pub(super) fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(colors::TEXT_SECONDARY));
 }
 
-pub(super) fn hairline(ui: &mut egui::Ui) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
-    ui.painter().hline(
-        rect.x_range(),
-        rect.center().y,
-        Stroke::new(1.0, colors::HAIRLINE),
-    );
-}
-
 impl DeckPadApp {
     /// Render the full workspace into `ui`: top bar plus only the active tab.
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
@@ -51,6 +41,32 @@ impl DeckPadApp {
         self.poll_tray(&ctx);
         self.tick(now);
         self.poll_updater(&ctx);
+        // Standard desktop shortcuts: Cmd/Ctrl+, opens Settings; Cmd/Ctrl+1..3 switch tabs; Esc closes modals.
+        if !ctx.egui_wants_keyboard_input() {
+            let (open_settings, tab_1, tab_2, tab_3, esc) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                (
+                    cmd && i.key_pressed(egui::Key::Comma),
+                    cmd && i.key_pressed(egui::Key::Num1),
+                    cmd && i.key_pressed(egui::Key::Num2),
+                    cmd && i.key_pressed(egui::Key::Num3),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if open_settings || tab_3 {
+                self.select_tab(ViewTab::Settings);
+            } else if tab_1 {
+                self.select_tab(ViewTab::Soundboard);
+            } else if tab_2 {
+                self.select_tab(ViewTab::StreamDeck);
+            } else if esc {
+                if self.bind_sound_modal.is_some() {
+                    self.bind_sound_modal = None;
+                } else if self.recorder.open && !self.recorder.is_recording() {
+                    self.recorder.close_panel();
+                }
+            }
+        }
         if self.pending_exit_for_update {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -443,15 +459,7 @@ impl DeckPadApp {
                     };
                     ("Engine Off".to_string(), colors::TEXT_SECONDARY, tooltip)
                 };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(status)
-                            .size(12.5)
-                            .color(color),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(tooltip);
+                theme::status_pill(ui, &status, color, &tooltip);
                 if !self.notice.is_empty() {
                     let notice = self.notice.clone();
                     ui.add(

@@ -1,6 +1,6 @@
 //! Settings tab: categorized Audio I/O, playback/normalization, hotkeys, integrations.
 
-use super::{field_label, hairline, secondary_text, section_heading};
+use super::{field_label, secondary_text};
 use crate::app::{
     DeckPadApp, NORMALIZE_MAX_LUFS, NORMALIZE_MIN_LUFS, NORMALIZE_SOUNDPAD_OFFSET, NormalizeUnit,
     UpdateUiState, playback_mode_label, routing_label,
@@ -82,55 +82,37 @@ impl DeckPadApp {
                     .id_salt("settings_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(780.0);
+                        ui.set_max_width(820.0);
 
-                        section_heading(ui, "Run mode (GUI vs. headless)");
-                        ui.add_space(8.0);
-                        self.ui_runtime_mode_settings(ui);
-
-                        ui.add_space(12.0);
-                        hairline(ui);
+                        theme::settings_card(ui, "Run Mode", |ui| {
+                            self.ui_runtime_mode_settings(ui);
+                        });
                         ui.add_space(16.0);
 
-                        section_heading(ui, "Audio input & output");
-                        ui.add_space(8.0);
-                        self.ui_audio_settings(ui);
-
-                        ui.add_space(12.0);
-                        hairline(ui);
+                        theme::settings_card(ui, "Audio Input & Output", |ui| {
+                            self.ui_audio_settings(ui);
+                        });
                         ui.add_space(16.0);
 
-                        section_heading(ui, "Playback & normalization");
-                        ui.add_space(8.0);
-                        self.ui_playback_settings(ui);
-
-                        ui.add_space(12.0);
-                        hairline(ui);
+                        theme::settings_card(ui, "Playback & Normalization", |ui| {
+                            self.ui_playback_settings(ui);
+                        });
                         ui.add_space(16.0);
 
-                        section_heading(ui, "Hotkeys & push-to-talk");
-                        ui.add_space(8.0);
-                        self.ui_hotkey_settings(ui);
-
-                        ui.add_space(12.0);
-                        hairline(ui);
+                        theme::settings_card(ui, "Hotkeys & Push-to-Talk", |ui| {
+                            self.ui_hotkey_settings(ui);
+                        });
                         ui.add_space(16.0);
 
-                        section_heading(ui, "Integrations");
-                        ui.add_space(8.0);
-                        self.ui_integration_settings(ui);
-
-                        ui.add_space(12.0);
-                        hairline(ui);
+                        theme::settings_card(ui, "Integrations", |ui| {
+                            self.ui_integration_settings(ui);
+                        });
                         ui.add_space(16.0);
 
-                        section_heading(ui, "Updates");
-                        ui.add_space(8.0);
-                        self.ui_update_settings(ui);
-
+                        theme::settings_card(ui, "Updates", |ui| {
+                            self.ui_update_settings(ui);
+                        });
                         ui.add_space(20.0);
-                        hairline(ui);
-                        ui.add_space(12.0);
 
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(12.0, 8.0);
@@ -255,7 +237,7 @@ impl DeckPadApp {
                     self.install_windows_apo();
                 }
                 if apo_installed
-                    && theme::button(ui, "Uninstall Mic Injection", ButtonKind::Ghost, true)
+                    && theme::button(ui, "Uninstall Mic Injection", ButtonKind::Destructive, true)
                         .clicked()
                 {
                     self.uninstall_windows_apo();

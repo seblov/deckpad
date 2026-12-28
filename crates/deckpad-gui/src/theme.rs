@@ -2,34 +2,43 @@
 
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Rect,
-    Response, Sense, Stroke, TextStyle, Ui, Vec2,
+    Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2,
 };
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-/// Palette tokens for the studio dark monochrome theme with one amber accent.
+/// Palette tokens for the studio dark theme with one warm amber accent and Apple HIG contrast.
 pub mod colors {
     use eframe::egui::Color32;
 
-    pub const PAGE: Color32 = Color32::from_rgb(0x0C, 0x0D, 0x0F);
-    pub const RAISED: Color32 = Color32::from_rgb(0x14, 0x16, 0x19);
-    pub const INTERACTIVE: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x24);
-    pub const ACTIVE: Color32 = Color32::from_rgb(0x22, 0x26, 0x2D);
-    pub const HAIRLINE: Color32 = Color32::from_rgb(0x26, 0x2A, 0x31);
-    pub const TEXT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF2);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x8C, 0x93, 0xA0);
-    pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x56, 0x5C, 0x68);
+    pub const PAGE: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
+    pub const RAISED: Color32 = Color32::from_rgb(0x15, 0x16, 0x1A);
+    pub const INTERACTIVE: Color32 = Color32::from_rgb(0x1F, 0x21, 0x27);
+    pub const ACTIVE: Color32 = Color32::from_rgb(0x2A, 0x2D, 0x35);
+    pub const PRESSED: Color32 = Color32::from_rgb(0x32, 0x36, 0x40);
+    pub const HAIRLINE: Color32 = Color32::from_rgb(0x2D, 0x30, 0x39);
+    pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF8);
+    /// Softened secondary label (~7.3:1 on PAGE, ~6.4:1 on RAISED).
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9E, 0xA4, 0xB0);
+    pub const TEXT_DISABLED: Color32 = Color32::from_rgb(0x6E, 0x74, 0x80);
 
-    /// Warm studio amber, reserved for the active playing sound, active tab, and primary buttons.
+    /// Warm studio amber, reserved for primary actions, active playback, and focus rings.
     pub const ACCENT: Color32 = Color32::from_rgb(0xE8, 0x9B, 0x2D);
     pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0xF2, 0xAD, 0x47);
-    pub const TEXT_ON_ACCENT: Color32 = Color32::from_rgb(0x0C, 0x0D, 0x0F);
+    pub const ACCENT_PRESSED: Color32 = Color32::from_rgb(0xC9, 0x82, 0x1E);
+    pub const TEXT_ON_ACCENT: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
 
-    /// Status colors, only shown together with truthful text.
-    pub const CONNECTED: Color32 = Color32::from_rgb(0x3F, 0xB9, 0x50);
-    pub const WARNING: Color32 = Color32::from_rgb(0xE0, 0x9F, 0x3E);
-    pub const ERROR: Color32 = Color32::from_rgb(0xE0, 0x52, 0x52);
+    /// Accessible destructive button fills (4.85:1+ with white text).
+    pub const DESTRUCTIVE: Color32 = Color32::from_rgb(0xD8, 0x3B, 0x31);
+    pub const DESTRUCTIVE_HOVER: Color32 = Color32::from_rgb(0xE5, 0x49, 0x3F);
+    pub const DESTRUCTIVE_PRESSED: Color32 = Color32::from_rgb(0xB9, 0x2F, 0x26);
+    pub const TEXT_ON_DESTRUCTIVE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+
+    /// Apple dark-mode semantic status colors (always paired with shape + text).
+    pub const CONNECTED: Color32 = Color32::from_rgb(0x30, 0xD1, 0x58);
+    pub const WARNING: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x0A);
+    pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0x45, 0x3A);
 }
 
 pub const SPACE_1: f32 = 4.0;
@@ -37,8 +46,9 @@ pub const SPACE_2: f32 = 8.0;
 pub const SPACE_3: f32 = 12.0;
 pub const SPACE_4: f32 = 16.0;
 
-pub const RADIUS: u8 = 6;
-pub const TOP_BAR_HEIGHT: f32 = 44.0;
+pub const RADIUS: u8 = 8;
+pub const RADIUS_LG: u8 = 12;
+pub const TOP_BAR_HEIGHT: f32 = 48.0;
 pub const TRANSPORT_BAR_HEIGHT: f32 = 54.0;
 pub const SIDEBAR_WIDTH: f32 = 188.0;
 pub const TABLE_ROW_HEIGHT: f32 = 36.0;
@@ -211,6 +221,7 @@ pub enum ButtonKind {
     Primary,
     Secondary,
     Ghost,
+    Destructive,
 }
 
 fn button_colors(
@@ -222,13 +233,15 @@ fn button_colors(
     if !enabled {
         let fill = match kind {
             ButtonKind::Ghost => Color32::TRANSPARENT,
-            ButtonKind::Primary | ButtonKind::Secondary => colors::RAISED,
+            ButtonKind::Primary | ButtonKind::Secondary | ButtonKind::Destructive => colors::RAISED,
         };
         return (fill, colors::TEXT_DISABLED);
     }
     match kind {
         ButtonKind::Primary => (
-            if hovered || pressed {
+            if pressed {
+                colors::ACCENT_PRESSED
+            } else if hovered {
                 colors::ACCENT_HOVER
             } else {
                 colors::ACCENT
@@ -236,7 +249,9 @@ fn button_colors(
             colors::TEXT_ON_ACCENT,
         ),
         ButtonKind::Secondary => (
-            if hovered || pressed {
+            if pressed {
+                colors::PRESSED
+            } else if hovered {
                 colors::ACTIVE
             } else {
                 colors::INTERACTIVE
@@ -244,37 +259,61 @@ fn button_colors(
             colors::TEXT,
         ),
         ButtonKind::Ghost => (
-            if hovered || pressed {
+            if pressed {
+                colors::ACTIVE
+            } else if hovered {
                 colors::INTERACTIVE
             } else {
                 Color32::TRANSPARENT
             },
-            if hovered {
+            if hovered || pressed {
                 colors::TEXT
             } else {
                 colors::TEXT_SECONDARY
             },
         ),
+        ButtonKind::Destructive => (
+            if pressed {
+                colors::DESTRUCTIVE_PRESSED
+            } else if hovered {
+                colors::DESTRUCTIVE_HOVER
+            } else {
+                colors::DESTRUCTIVE
+            },
+            colors::TEXT_ON_DESTRUCTIVE,
+        ),
     }
 }
 
-/// Flat palette button with explicit hover colors and 6px radius.
+/// Draw a subtle focus ring around a control when keyboard-focused.
+fn paint_focus_ring(ui: &Ui, rect: Rect, radius: u8, focused: bool) {
+    if focused {
+        ui.painter().rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(radius.saturating_add(1)),
+            Stroke::new(1.5, colors::ACCENT),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// Studio button with distinct hover/press states, 28px minimum hit target, and keyboard focus ring.
 pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Response {
-    let font = if kind == ButtonKind::Primary {
+    let font = if matches!(kind, ButtonKind::Primary | ButtonKind::Destructive) {
         bold_font(13.0)
     } else {
         FontId::proportional(13.0)
     };
     let padding = if kind == ButtonKind::Ghost {
-        Vec2::new(8.0, 5.0)
+        Vec2::new(10.0, 5.0)
     } else {
-        Vec2::new(12.0, 6.0)
+        Vec2::new(14.0, 6.0)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, colors::TEXT);
     let size = Vec2::new(
-        galley.size().x + padding.x * 2.0,
+        (galley.size().x + padding.x * 2.0).max(28.0),
         (galley.size().y + padding.y * 2.0).max(28.0),
     );
     let sense = if enabled {
@@ -290,7 +329,16 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
     if fill != Color32::TRANSPARENT {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS), fill);
+        if kind == ButtonKind::Secondary && enabled {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(RADIUS),
+                Stroke::new(1.0, colors::HAIRLINE),
+                StrokeKind::Inside,
+            );
+        }
     }
+    paint_focus_ring(ui, rect, RADIUS, enabled && response.has_focus());
     ui.painter().galley_with_override_text_color(
         rect.center() - galley.size() / 2.0,
         galley,
@@ -301,6 +349,61 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
     } else {
         response
     }
+}
+
+/// Grouped macOS-style rounded card container for Settings and Inspector sections.
+pub fn settings_card(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui)) {
+    ui.label(
+        RichText::new(title)
+            .font(bold_font(13.5))
+            .color(colors::TEXT),
+    );
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(colors::RAISED)
+        .stroke(Stroke::new(1.0, colors::HAIRLINE))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(200.0));
+            add_contents(ui);
+        });
+}
+
+/// Status badge pairing a geometric dot with text (never conveying state by color alone).
+pub fn status_pill(ui: &mut Ui, label: &str, dot_color: Color32, tooltip: &str) -> Response {
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, colors::TEXT);
+    let dot_diameter = 7.0;
+    let gap = 7.0;
+    let pad_x = 10.0;
+    let size = Vec2::new(
+        pad_x * 2.0 + dot_diameter + gap + galley.size().x,
+        28.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(14), colors::RAISED);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, colors::HAIRLINE),
+        StrokeKind::Inside,
+    );
+    let dot_center = egui::pos2(rect.left() + pad_x + dot_diameter * 0.5, rect.center().y);
+    ui.painter()
+        .circle_filled(dot_center, dot_diameter * 0.5, dot_color);
+    ui.painter().galley_with_override_text_color(
+        egui::pos2(
+            rect.left() + pad_x + dot_diameter + gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        colors::TEXT,
+    );
+    response.on_hover_text(tooltip)
 }
 
 /// Palette button painted inside an exact rectangle (used by table rows).
@@ -345,7 +448,7 @@ pub fn button_in_rect(
     }
 }
 
-/// Segmented choice button used for routing, units, and playback mode controls.
+/// Segmented choice button used for routing, units, and playback mode controls (28px hit target).
 pub fn choice_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let font = if selected {
         bold_font(12.5)
@@ -355,14 +458,17 @@ pub fn choice_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, colors::TEXT);
-    let padding = Vec2::new(10.0, 5.0);
+    let padding = Vec2::new(12.0, 5.0);
     let size = Vec2::new(
         galley.size().x + padding.x * 2.0,
-        (galley.size().y + padding.y * 2.0).max(26.0),
+        (galley.size().y + padding.y * 2.0).max(28.0),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let pressed = response.is_pointer_button_down_on();
     let fill = if selected {
         colors::ACTIVE
+    } else if pressed {
+        colors::PRESSED
     } else if response.hovered() {
         colors::INTERACTIVE
     } else {
@@ -371,7 +477,16 @@ pub fn choice_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
     if fill != Color32::TRANSPARENT {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS), fill);
+        if selected {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(RADIUS),
+                Stroke::new(1.0, colors::HAIRLINE),
+                StrokeKind::Inside,
+            );
+        }
     }
+    paint_focus_ring(ui, rect, RADIUS, response.has_focus());
     let text_color = if selected || response.hovered() {
         colors::TEXT
     } else {
@@ -425,13 +540,13 @@ pub fn tab(ui: &mut Ui, label: &str, selected: bool) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Single-line text input on an interactive surface with a hairline border.
+/// Single-line text input on an interactive surface with a 28px hit target and focus ring.
 pub fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
-    egui::Frame::new()
+    let frame_resp = egui::Frame::new()
         .fill(colors::INTERACTIVE)
         .stroke(Stroke::new(1.0, colors::HAIRLINE))
         .corner_radius(CornerRadius::same(RADIUS))
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(value)
@@ -442,56 +557,66 @@ pub fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Re
                     .text_color(colors::TEXT)
                     .font(FontId::proportional(13.0)),
             )
-        })
-        .inner
+        });
+    paint_focus_ring(
+        ui,
+        frame_resp.response.rect,
+        RADIUS,
+        frame_resp.inner.has_focus(),
+    );
+    frame_resp.inner
 }
 
-/// Monochrome checkbox with a text label.
+/// Accessible 28px toggle switch with a text label (Apple dark-mode pill switch).
 pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), FontId::proportional(13.0), colors::TEXT);
-    let box_size = 16.0;
-    let gap = 8.0;
-    let size = Vec2::new(box_size + gap + galley.size().x, 22.0);
+    let track_w = 34.0;
+    let track_h = 20.0;
+    let gap = 10.0;
+    let size = Vec2::new(track_w + gap + galley.size().x, 28.0);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
         *checked = !*checked;
         response.mark_changed();
     }
-    let box_rect = Rect::from_min_size(
-        egui::pos2(rect.left(), rect.center().y - box_size / 2.0),
-        Vec2::splat(box_size),
+    let track_rect = Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - track_h / 2.0),
+        Vec2::new(track_w, track_h),
     );
-    let fill = if *checked {
-        colors::TEXT
+    let track_fill = if *checked {
+        colors::CONNECTED
+    } else if response.hovered() {
+        colors::ACTIVE
     } else {
         colors::INTERACTIVE
     };
-    let stroke = if response.hovered() {
-        Stroke::new(1.0, colors::TEXT_SECONDARY)
-    } else {
-        Stroke::new(1.0, colors::HAIRLINE)
-    };
     ui.painter()
-        .rect_filled(box_rect, CornerRadius::same(4), fill);
-    ui.painter().rect_stroke(
-        box_rect,
-        CornerRadius::same(4),
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    if *checked {
-        let check = Stroke::new(1.6, colors::PAGE);
-        let start = egui::pos2(box_rect.left() + 3.5, box_rect.center().y);
-        let mid = egui::pos2(box_rect.left() + 6.5, box_rect.bottom() - 4.5);
-        let end = egui::pos2(box_rect.right() - 3.5, box_rect.top() + 4.5);
-        ui.painter().line_segment([start, mid], check);
-        ui.painter().line_segment([mid, end], check);
+        .rect_filled(track_rect, CornerRadius::same(10), track_fill);
+    if !*checked {
+        ui.painter().rect_stroke(
+            track_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, colors::HAIRLINE),
+            StrokeKind::Inside,
+        );
     }
+    paint_focus_ring(ui, track_rect, 10, response.has_focus());
+    let knob_r = 7.5;
+    let knob_x = if *checked {
+        track_rect.right() - 10.0
+    } else {
+        track_rect.left() + 10.0
+    };
+    ui.painter().circle_filled(
+        egui::pos2(knob_x, track_rect.center().y),
+        knob_r,
+        Color32::WHITE,
+    );
     ui.painter().galley_with_override_text_color(
         egui::pos2(
-            box_rect.right() + gap,
+            track_rect.right() + gap,
             rect.center().y - galley.size().y / 2.0,
         ),
         galley,
@@ -578,22 +703,52 @@ pub fn slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, width: f
 mod tests {
     use super::*;
 
+    fn relative_luminance(c: Color32) -> f64 {
+        let lin = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
     fn palette_tokens_match_studio_hex_values() {
-        assert_eq!(colors::PAGE, Color32::from_rgb(0x0C, 0x0D, 0x0F));
-        assert_eq!(colors::RAISED, Color32::from_rgb(0x14, 0x16, 0x19));
-        assert_eq!(colors::INTERACTIVE, Color32::from_rgb(0x1C, 0x1F, 0x24));
-        assert_eq!(colors::ACTIVE, Color32::from_rgb(0x22, 0x26, 0x2D));
-        assert_eq!(colors::HAIRLINE, Color32::from_rgb(0x26, 0x2A, 0x31));
-        assert_eq!(colors::TEXT, Color32::from_rgb(0xEC, 0xEE, 0xF2));
-        assert_eq!(colors::TEXT_SECONDARY, Color32::from_rgb(0x8C, 0x93, 0xA0));
-        assert_eq!(colors::TEXT_DISABLED, Color32::from_rgb(0x56, 0x5C, 0x68));
+        assert_eq!(colors::PAGE, Color32::from_rgb(0x0B, 0x0C, 0x0E));
+        assert_eq!(colors::RAISED, Color32::from_rgb(0x15, 0x16, 0x1A));
+        assert_eq!(colors::INTERACTIVE, Color32::from_rgb(0x1F, 0x21, 0x27));
+        assert_eq!(colors::ACTIVE, Color32::from_rgb(0x2A, 0x2D, 0x35));
+        assert_eq!(colors::PRESSED, Color32::from_rgb(0x32, 0x36, 0x40));
+        assert_eq!(colors::HAIRLINE, Color32::from_rgb(0x2D, 0x30, 0x39));
+        assert_eq!(colors::TEXT, Color32::from_rgb(0xF2, 0xF4, 0xF8));
+        assert_eq!(colors::TEXT_SECONDARY, Color32::from_rgb(0x9E, 0xA4, 0xB0));
+        assert_eq!(colors::TEXT_DISABLED, Color32::from_rgb(0x6E, 0x74, 0x80));
         assert_eq!(colors::ACCENT, Color32::from_rgb(0xE8, 0x9B, 0x2D));
         assert_eq!(colors::ACCENT_HOVER, Color32::from_rgb(0xF2, 0xAD, 0x47));
-        assert_eq!(colors::TEXT_ON_ACCENT, Color32::from_rgb(0x0C, 0x0D, 0x0F));
-        assert_eq!(colors::CONNECTED, Color32::from_rgb(0x3F, 0xB9, 0x50));
-        assert_eq!(colors::WARNING, Color32::from_rgb(0xE0, 0x9F, 0x3E));
-        assert_eq!(colors::ERROR, Color32::from_rgb(0xE0, 0x52, 0x52));
+        assert_eq!(colors::ACCENT_PRESSED, Color32::from_rgb(0xC9, 0x82, 0x1E));
+        assert_eq!(colors::TEXT_ON_ACCENT, Color32::from_rgb(0x0B, 0x0C, 0x0E));
+        assert_eq!(colors::DESTRUCTIVE, Color32::from_rgb(0xD8, 0x3B, 0x31));
+        assert_eq!(colors::CONNECTED, Color32::from_rgb(0x30, 0xD1, 0x58));
+        assert_eq!(colors::WARNING, Color32::from_rgb(0xFF, 0x9F, 0x0A));
+        assert_eq!(colors::ERROR, Color32::from_rgb(0xFF, 0x45, 0x3A));
+
+        // Apple HIG WCAG contrast floors:
+        assert!(contrast_ratio(colors::TEXT, colors::PAGE) >= 15.0);
+        assert!(contrast_ratio(colors::TEXT, colors::RAISED) >= 14.0);
+        assert!(contrast_ratio(colors::TEXT_SECONDARY, colors::PAGE) >= 7.0);
+        assert!(contrast_ratio(colors::TEXT_SECONDARY, colors::RAISED) >= 6.0);
+        assert!(contrast_ratio(colors::TEXT_ON_ACCENT, colors::ACCENT) >= 8.0);
+        assert!(contrast_ratio(colors::TEXT_ON_DESTRUCTIVE, colors::DESTRUCTIVE) >= 4.5);
     }
 
     #[test]

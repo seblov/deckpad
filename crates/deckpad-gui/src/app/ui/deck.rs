@@ -159,10 +159,10 @@ impl DeckPadApp {
             if theme::button(ui, "Scan USB", ButtonKind::Secondary, true).clicked() {
                 self.refresh_physical_decks();
             }
-            if theme::button(ui, "Import Elgato Profile", ButtonKind::Secondary, true).clicked() {
+            if theme::button(ui, "Import Profile…", ButtonKind::Secondary, true).clicked() {
                 self.import_elgato_profile_dialog();
             }
-            if theme::button(ui, "Export .sdProfile", ButtonKind::Ghost, true).clicked() {
+            if theme::button(ui, "Export .sdProfile…", ButtonKind::Ghost, true).clicked() {
                 self.export_elgato_profile_dialog();
             }
             let plugins_label = format!(
@@ -309,7 +309,7 @@ impl DeckPadApp {
                 {
                     rename_to = Some(self.inspector_page_name.clone());
                 }
-                if theme::button(ui, "Delete Page", ButtonKind::Ghost, pages.len() > 1).clicked() {
+                if theme::button(ui, "Delete Page", ButtonKind::Destructive, pages.len() > 1).clicked() {
                     delete_page = true;
                 }
             }
@@ -1125,7 +1125,7 @@ impl DeckPadApp {
                     let _ = self.bind_selected_sound_to_key(key_index);
                 }
                 ui.add_space(6.0);
-                if theme::button(ui, "Clear Key", ButtonKind::Ghost, true).clicked() {
+                if theme::button(ui, "Clear Key", ButtonKind::Destructive, true).clicked() {
                     let _ = self.clear_key(key_index);
                 }
                 if physical {
