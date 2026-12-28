@@ -147,7 +147,7 @@ jobs:
 
   build-macos-arm64:
     needs: prepare
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -175,6 +175,7 @@ jobs:
 
   publish-release:
     needs: [prepare, build-windows, build-linux, build-macos-arm64]
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos-arm64.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
