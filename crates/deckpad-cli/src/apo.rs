@@ -499,17 +499,24 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
             return Ok(());
         }
         for ep in endpoints {
-            let attached = read_endpoint_fx_snapshot(&reg, &ep.guid, FxMode::Sfx)
+            let attached_efx = read_endpoint_fx_snapshot(&reg, &ep.guid, FxMode::Efx)
                 .ok()
                 .and_then(|fx| fx.original_apo_clsid)
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(DECKPAD_APO_CLSID));
-            println!(
-                "  {} | {} | APO={}",
-                ep.guid,
-                ep.name,
-                if attached { "INSTALLED" } else { "none" }
-            );
+            let attached_sfx = read_endpoint_fx_snapshot(&reg, &ep.guid, FxMode::Sfx)
+                .ok()
+                .and_then(|fx| fx.original_apo_clsid)
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(DECKPAD_APO_CLSID));
+            let state = if attached_efx {
+                "INSTALLED (EFX)"
+            } else if attached_sfx {
+                "LEGACY SFX (re-run install to migrate to EFX)"
+            } else {
+                "none"
+            };
+            println!("  {} | {} | APO={state}", ep.guid, ep.name);
         }
         Ok(())
     }
@@ -550,10 +557,20 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
 
         for ep in &targets {
             ensure_fx_key_writable(&ep.guid)?;
-            install_endpoint_fx(&mut reg, &spec, &ep.guid, FxMode::Sfx).map_err(|err| {
-                anyhow::anyhow!("failed to attach APO to {} ({}): {err}", ep.name, ep.guid)
+            // Clean up any legacy SFX (,5) attachment from earlier DeckPad versions:
+            // Windows Capture endpoints only load EFX (,7) and MFX (,6), never SFX (,5).
+            let legacy_sfx = read_endpoint_fx_snapshot(&reg, &ep.guid, FxMode::Sfx)
+                .ok()
+                .and_then(|fx| fx.original_apo_clsid)
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(DECKPAD_APO_CLSID));
+            if legacy_sfx {
+                let _ = restore_endpoint_fx(&mut reg, &spec, &ep.guid, FxMode::Sfx);
+            }
+            install_endpoint_fx(&mut reg, &spec, &ep.guid, FxMode::Efx).map_err(|err| {
+                anyhow::anyhow!("failed to attach APO (EFX) to {} ({}): {err}", ep.name, ep.guid)
             })?;
-            println!("Attached DeckPad APO to {} ({})", ep.name, ep.guid);
+            println!("Attached DeckPad APO (EFX) to {} ({})", ep.name, ep.guid);
         }
 
         // Allow Windows `audiodg.exe` to load unsigned user-mode APO DLLs.
@@ -574,7 +591,7 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
         }
         let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
         Ok(format!(
-            "Installed DeckPad APO on {} endpoint(s): {}",
+            "Installed DeckPad APO (EFX) on {} endpoint(s): {}",
             targets.len(),
             names.join(", ")
         ))
@@ -584,17 +601,28 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
         let spec = ApoRegistrationSpec::new("");
         let mut reg = WindowsRegistry;
         for ep in list_active_capture_endpoints() {
-            let attached = read_endpoint_fx_snapshot(&reg, &ep.guid, FxMode::Sfx)
-                .ok()
-                .and_then(|fx| fx.original_apo_clsid)
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(DECKPAD_APO_CLSID));
-            if attached {
-                let _ = ensure_fx_key_writable(&ep.guid);
-                restore_endpoint_fx(&mut reg, &spec, &ep.guid, FxMode::Sfx).map_err(|err| {
-                    anyhow::anyhow!("failed to restore FxProperties on {}: {err}", ep.name)
-                })?;
-                println!("Restored original audio FX on {} ({})", ep.name, ep.guid);
+            for mode in [FxMode::Efx, FxMode::Sfx] {
+                let attached = read_endpoint_fx_snapshot(&reg, &ep.guid, mode)
+                    .ok()
+                    .and_then(|fx| fx.original_apo_clsid)
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(DECKPAD_APO_CLSID));
+                if attached {
+                    let _ = ensure_fx_key_writable(&ep.guid);
+                    restore_endpoint_fx(&mut reg, &spec, &ep.guid, mode).map_err(|err| {
+                        anyhow::anyhow!(
+                            "failed to restore {} FxProperties on {}: {err}",
+                            mode.as_str(),
+                            ep.name
+                        )
+                    })?;
+                    println!(
+                        "Restored original audio FX ({}) on {} ({})",
+                        mode.as_str(),
+                        ep.name,
+                        ep.guid
+                    );
+                }
             }
         }
         unregister_apo(&mut reg, &spec)
