@@ -59,8 +59,9 @@ impl DeckPadApp {
         );
 
         let inspector = egui::Panel::right("key_inspector")
-            .exact_size(theme::INSPECTOR_WIDTH)
-            .resizable(false)
+            .default_size(theme::INSPECTOR_WIDTH)
+            .size_range(280.0..=720.0)
+            .resizable(true)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()

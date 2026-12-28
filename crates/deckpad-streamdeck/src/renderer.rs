@@ -273,8 +273,8 @@ impl KeyRenderer {
 
     /// Render a key visual plus live playback overlays into an RGBA buffer.
     ///
-    /// `KeyVisual::icon_path` is intentionally not loaded here; the renderer is
-    /// pure RGBA compositing with no image-codec dependency.
+    /// When `KeyVisual::icon_path` points to a readable PNG/JPEG/GIF/BMP/WebP image,
+    /// it is scaled cleanly into the key frame and composited beneath any label/overlay.
     pub fn render(&self, visual: &KeyVisual, playback: &PlaybackState) -> RgbaImage {
         let background = visual
             .background_hex
@@ -296,15 +296,52 @@ impl KeyRenderer {
         } else {
             0
         };
-        let text_area_height = self.height - progress_height;
+        let content_height = self.height - progress_height;
 
-        draw_label(
-            &mut image,
-            &visual.label,
-            text_color,
-            self.width,
-            text_area_height,
-        );
+        let has_icon = visual
+            .icon_path
+            .as_deref()
+            .and_then(load_icon_rgba)
+            .is_some_and(|icon| {
+                if icon.width == 0 || icon.height == 0 {
+                    return false;
+                }
+                let scale = (self.width as f32 / icon.width as f32)
+                    .min(content_height as f32 / icon.height as f32);
+                let dst_w = ((icon.width as f32 * scale).round() as u32).clamp(1, self.width);
+                let dst_h =
+                    ((icon.height as f32 * scale).round() as u32).clamp(1, content_height);
+                let scaled = icon.resize_bilinear(dst_w, dst_h);
+                let dst_x = ((self.width - dst_w) / 2) as i32;
+                let dst_y = ((content_height - dst_h) / 2) as i32;
+                image.blit(&scaled, dst_x, dst_y);
+                true
+            });
+
+        if has_icon {
+            if !visual.label.trim().is_empty() {
+                let strip_h = (content_height / 4).clamp(14, 24).min(content_height);
+                let strip_y = (content_height - strip_h) as i32;
+                let overlay = RgbaImage::new(self.width, strip_h, [0, 0, 0, 175]);
+                image.blit(&overlay, 0, strip_y);
+                draw_label_in_band(
+                    &mut image,
+                    &visual.label,
+                    [255, 255, 255, 255],
+                    self.width,
+                    strip_y,
+                    strip_h,
+                );
+            }
+        } else {
+            draw_label(
+                &mut image,
+                &visual.label,
+                text_color,
+                self.width,
+                content_height,
+            );
+        }
 
         if visual.show_progress {
             let bar_y = (self.height - progress_height) as i32;
@@ -533,6 +570,44 @@ fn draw_mute_badge(image: &mut RgbaImage) {
     if radius >= 6 {
         draw_text(image, "M", cx - 2, cy - 3, 1, BADGE_TEXT_COLOR);
     }
+}
+
+fn load_icon_rgba(path: &std::path::Path) -> Option<RgbaImage> {
+    let dyn_img = image::open(path).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(RgbaImage {
+        width,
+        height,
+        pixels: rgba.into_raw(),
+    })
+}
+
+fn draw_label_in_band(
+    image: &mut RgbaImage,
+    label: &str,
+    color: [u8; 4],
+    area_width: u32,
+    band_y: i32,
+    band_height: u32,
+) {
+    let text = label.trim();
+    if text.is_empty() || area_width < 3 || band_height < 7 {
+        return;
+    }
+    let scale = (band_height / 14).max(1);
+    let advance = 6 * scale;
+    let glyph_h = 7 * scale;
+    let max_chars = ((area_width.saturating_sub(6)) / advance).max(1) as usize;
+    let upper: String = text.chars().map(|c| c.to_ascii_uppercase()).collect();
+    let clipped: String = upper.chars().take(max_chars).collect();
+    if clipped.is_empty() {
+        return;
+    }
+    let line_width = clipped.chars().count() as u32 * advance - scale;
+    let start_x = ((area_width as i32 - line_width as i32) / 2).max(0);
+    let y = band_y + ((band_height as i32 - glyph_h as i32) / 2).max(0);
+    draw_text(image, &clipped, start_x, y, scale, color);
 }
 
 fn draw_label(
@@ -1084,5 +1159,33 @@ mod tests {
         assert_eq!(rotated, img.rotate_180());
         // Top accent bar moved to bottom after 180° rotation.
         assert_eq!(rotated.pixel(10, 57), Some([0x38, 0xbd, 0xf8, 255]));
+    }
+
+    #[test]
+    fn render_composites_png_icon_onto_key_lcd() {
+        let icon_path = std::env::temp_dir().join(format!(
+            "deckpad-key-icon-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        let mut png = image::RgbaImage::new(16, 16);
+        for pixel in png.pixels_mut() {
+            *pixel = image::Rgba([0xE0, 0x20, 0x20, 0xFF]);
+        }
+        png.save(&icon_path).expect("save test icon png");
+
+        let visual = KeyVisual {
+            label: "Open".into(),
+            icon_path: Some(icon_path.clone()),
+            background_hex: Some("#000000".into()),
+            text_color_hex: None,
+            show_progress: false,
+        };
+        let rendered = KeyRenderer::new(72, 72).render(&visual, &PlaybackState::default());
+        let _ = std::fs::remove_file(&icon_path);
+
+        // Center of the key should show the composited red icon pixels.
+        assert_eq!(rendered.pixel(36, 24), Some([0xE0, 0x20, 0x20, 0xFF]));
+        // Bottom label band should contain white label pixels over a darkened strip.
+        assert!(count_color(&rendered, [255, 255, 255, 255]) > 0);
     }
 }
