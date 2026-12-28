@@ -10,7 +10,7 @@ use deckpad_core::deck::{DeckKey, DeckProfile};
 use deckpad_core::ipc::{
     CaptureSource, DaemonCommand, DaemonResponse, DaemonStatus, IpcAudioDevice, IpcPluginInfo,
     IpcPluginKeyState, IpcRecordingFormat, PhysicalDeckInfo, RecordingStatus,
-    default_ipc_endpoint, read_frame, write_frame,
+    default_ipc_endpoint, encode_frame, read_frame,
 };
 use deckpad_core::sound::{RoutingTarget, SoundId};
 use std::io::{Read, Write};
@@ -190,9 +190,18 @@ impl IpcClient {
             }
             return Some(response);
         }
+        let frame = match encode_frame(command) {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                return None;
+            }
+        };
         let stream = self.stream.as_mut()?;
-        let result: Result<DaemonResponse, deckpad_core::ipc::IpcError> =
-            write_frame(stream, command).and_then(|()| read_frame(stream));
+        let result: Result<DaemonResponse, deckpad_core::ipc::IpcError> = stream
+            .write_all(&frame)
+            .map_err(deckpad_core::ipc::IpcError::Io)
+            .and_then(|()| read_frame(stream));
         match result {
             Ok(response) => {
                 if let DaemonResponse::Error(message) = &response {

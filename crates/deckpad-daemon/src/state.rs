@@ -1718,6 +1718,35 @@ impl DaemonState {
                 name,
                 settings,
             } => {
+                // Execute imported BarRaider Soundpad Play Sound actions natively against
+                // DeckPad's own sound library so migrated Elgato profiles work out of the box.
+                if uuid == "com.barraider.soundpadplay" {
+                    let sound_index = settings.get("soundIndex").and_then(|v| {
+                        v.as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+                    });
+                    if let Some(idx) = sound_index
+                        && idx > 0
+                        && self.play_sound_index(idx, None)
+                    {
+                        return;
+                    }
+                    if let Some(title) = settings
+                        .get("soundTitle")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Some(pos) = self
+                            .sounds
+                            .iter()
+                            .position(|s| s.title.eq_ignore_ascii_case(title))
+                        && let Ok(idx) = i32::try_from(pos + 1)
+                    {
+                        let _ = self.play_sound_index(idx, None);
+                        return;
+                    }
+                }
                 let context = match ctx {
                     Some((deck_id, page_index, key_index)) => {
                         format!("{deck_id}:{page_index}:{key_index}")

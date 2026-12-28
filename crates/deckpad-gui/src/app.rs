@@ -1468,7 +1468,12 @@ impl DeckPadApp {
                 "Engine not running — start the DeckPad engine to push keys to hardware.".into();
             return false;
         }
-        if self.ipc.push_deck_to_hardware(&deck.id) {
+        let ok = if let Some(profile) = self.physical_profiles.get(&deck.id).cloned() {
+            self.ipc.sync_deck_profile(&deck.id, &profile)
+        } else {
+            self.ipc.push_deck_to_hardware(&deck.id)
+        };
+        if ok {
             self.notice = format!("Pushed all keys to {}", deck.name);
             true
         } else {
@@ -3197,14 +3202,14 @@ impl DeckPadApp {
             self.selected_key = None;
             self.inspector_synced = None;
             self.last_pressed = None;
-            let synced = self.ipc.is_connected()
-                && self.ipc.sync_deck_profile(&deck_id, &profile);
+            let was_connected = self.ipc.is_connected();
+            let synced = was_connected && self.ipc.sync_deck_profile(&deck_id, &profile);
             self.notice = if synced {
                 format!(
                     "Imported Elgato profile '{profile_name}' ({page_count} page(s), {key_count} key(s)) to {}",
                     deck.name
                 )
-            } else if self.ipc.is_connected() {
+            } else if was_connected {
                 format!(
                     "Imported Elgato profile '{profile_name}' locally, but pushing it to {} failed: {}",
                     deck.name,

@@ -1120,7 +1120,27 @@ fn translate_elgato_action(entry: &ElgatoActionEntry, ctx: &ElgatoActionContext)
             },
             None => plugin_action(entry),
         },
-        SOUNDPAD_PLAY_UUID => plugin_action(entry),
+        SOUNDPAD_PLAY_UUID => {
+            // BarRaider's Soundpad plugin caches the entire soundboard list (`sounds`,
+            // `categories`) inside every key's Settings object (~18 KB per key). Strip
+            // those redundant dropdown caches while preserving `soundIndex`, `soundTitle`,
+            // `pushToPlay`, etc., so large profiles stay compact and fast over IPC.
+            let mut settings = entry.settings.clone();
+            if let Some(obj) = settings.as_object_mut() {
+                if !obj.contains_key("soundTitle")
+                    && let Some(resolved) = soundpad_sound_name(&entry.settings)
+                {
+                    obj.insert("soundTitle".to_string(), Value::String(resolved));
+                }
+                obj.remove("sounds");
+                obj.remove("categories");
+            }
+            DeckAction::PluginAction {
+                uuid: entry.uuid.clone(),
+                name: entry.name.clone(),
+                settings,
+            }
+        }
         SOUNDPAD_STOP_UUID => DeckAction::StopAll,
         "com.elgato.streamdeck.system.hotkey" => {
             let chord = extract_elgato_hotkey(&entry.settings);
