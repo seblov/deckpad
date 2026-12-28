@@ -477,21 +477,23 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
              $dll = '{escaped}'; \
              $sig = Get-AuthenticodeSignature -FilePath $dll; \
              if ($sig.Status -eq 'Valid') {{ Write-Output 'ALREADY_SIGNED'; exit 0 }}; \
+             Stop-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue; \
              $subject = 'CN=DeckPad Local APO Signing'; \
              $cert = Get-ChildItem Cert:\\LocalMachine\\My | Where-Object {{ $_.Subject -eq $subject -and $_.HasPrivateKey }} | Select-Object -First 1; \
              if (-not $cert) {{ \
                $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -CertStoreLocation 'Cert:\\LocalMachine\\My' -NotAfter (Get-Date).AddYears(10) \
              }}; \
-             $thumb = $cert.Thumbprint; \
-             $tmpCer = Join-Path $env:TEMP ('deckpad-apo-' + $thumb + '.cer'); \
-             Export-Certificate -Cert $cert -FilePath $tmpCer -Force | Out-Null; \
-             try {{ \
-               if (-not (Test-Path ('Cert:\\LocalMachine\\Root\\' + $thumb))) {{ Import-Certificate -FilePath $tmpCer -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null }}; \
-               if (-not (Test-Path ('Cert:\\LocalMachine\\TrustedPublisher\\' + $thumb))) {{ Import-Certificate -FilePath $tmpCer -CertStoreLocation 'Cert:\\LocalMachine\\TrustedPublisher' | Out-Null }} \
-             }} finally {{ Remove-Item $tmpCer -Force -ErrorAction SilentlyContinue }}; \
+             $pub = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)); \
+             foreach ($storeName in @('Root', 'TrustedPublisher')) {{ \
+               $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, 'LocalMachine'); \
+               $store.Open('ReadWrite'); \
+               try {{ \
+                 if (-not ($store.Certificates | Where-Object {{ $_.Thumbprint -eq $cert.Thumbprint }})) {{ $store.Add($pub) }} \
+               }} finally {{ $store.Close() }} \
+             }}; \
              $res = Set-AuthenticodeSignature -FilePath $dll -Certificate $cert -HashAlgorithm SHA256; \
              if ($res.Status -ne 'Valid') {{ throw ('Authenticode signing failed: ' + $res.Status + ' - ' + $res.StatusMessage) }}; \
-             Write-Output ('SIGNED_OK ' + $thumb)"
+             Write-Output ('SIGNED_OK ' + $cert.Thumbprint)"
         );
         let output = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
