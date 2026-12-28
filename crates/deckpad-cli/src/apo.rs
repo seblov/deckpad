@@ -470,6 +470,48 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
         }
     }
 
+    fn sign_apo_dll_if_unsigned(dll: &Path) -> Result<()> {
+        let escaped = dll.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $dll = '{escaped}'; \
+             $sig = Get-AuthenticodeSignature -FilePath $dll; \
+             if ($sig.Status -eq 'Valid') {{ Write-Output 'ALREADY_SIGNED'; exit 0 }}; \
+             $subject = 'CN=DeckPad Local APO Signing'; \
+             $cert = Get-ChildItem Cert:\\LocalMachine\\My | Where-Object {{ $_.Subject -eq $subject -and $_.HasPrivateKey }} | Select-Object -First 1; \
+             if (-not $cert) {{ \
+               $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -CertStoreLocation 'Cert:\\LocalMachine\\My' -NotAfter (Get-Date).AddYears(10) \
+             }}; \
+             $thumb = $cert.Thumbprint; \
+             $tmpCer = Join-Path $env:TEMP ('deckpad-apo-' + $thumb + '.cer'); \
+             Export-Certificate -Cert $cert -FilePath $tmpCer -Force | Out-Null; \
+             try {{ \
+               if (-not (Test-Path ('Cert:\\LocalMachine\\Root\\' + $thumb))) {{ Import-Certificate -FilePath $tmpCer -CertStoreLocation 'Cert:\\LocalMachine\\Root' | Out-Null }}; \
+               if (-not (Test-Path ('Cert:\\LocalMachine\\TrustedPublisher\\' + $thumb))) {{ Import-Certificate -FilePath $tmpCer -CertStoreLocation 'Cert:\\LocalMachine\\TrustedPublisher' | Out-Null }} \
+             }} finally {{ Remove-Item $tmpCer -Force -ErrorAction SilentlyContinue }}; \
+             $res = Set-AuthenticodeSignature -FilePath $dll -Certificate $cert -HashAlgorithm SHA256; \
+             if ($res.Status -ne 'Valid') {{ throw ('Authenticode signing failed: ' + $res.Status + ' - ' + $res.StatusMessage) }}; \
+             Write-Output ('SIGNED_OK ' + $thumb)"
+        );
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .context("failed to run Authenticode signing helper")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            bail!(
+                "failed to Authenticode-sign APO DLL {}: {} {}",
+                dll.display(),
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        println!("APO DLL Authenticode status: {}", stdout.trim());
+        Ok(())
+    }
+
     fn restart_windows_audio() -> Result<()> {
         let status = Command::new("powershell.exe")
             .args([
@@ -527,6 +569,8 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
         no_restart_audio: bool,
     ) -> Result<String> {
         let dll = resolve_apo_dll(dll_override)?;
+        // Windows 10/11 audiodg.exe requires APO DLLs to carry a trusted Authenticode signature.
+        sign_apo_dll_if_unsigned(&dll)?;
         let dll_str = dll.to_string_lossy().into_owned();
         let spec = ApoRegistrationSpec::new(dll_str.clone());
         let mut reg = WindowsRegistry;
@@ -566,6 +610,12 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
                 .is_some_and(|c| c.eq_ignore_ascii_case(DECKPAD_APO_CLSID));
             if legacy_sfx {
                 let _ = restore_endpoint_fx(&mut reg, &spec, &ep.guid, FxMode::Sfx);
+                let fx_key = format!(
+                    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{}\FxProperties",
+                    ep.guid
+                );
+                let _ = reg.delete_value(&fx_key, FxMode::Sfx.clsid_value_name());
+                let _ = reg.delete_value(&fx_key, FxMode::Sfx.processing_modes_value_name());
             }
             install_endpoint_fx(&mut reg, &spec, &ep.guid, FxMode::Efx).map_err(|err| {
                 anyhow::anyhow!("failed to attach APO (EFX) to {} ({}): {err}", ep.name, ep.guid)
