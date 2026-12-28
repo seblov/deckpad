@@ -8,7 +8,7 @@
 use crate::device::{DeviceDescriptor, ImageRotation};
 use deckpad_core::deck::{DeckDeviceKind, KeyVisual};
 
-pub const DEFAULT_BACKGROUND: [u8; 4] = [30, 41, 59, 255];
+pub const DEFAULT_BACKGROUND: [u8; 4] = [0, 0, 0, 255];
 pub const DEFAULT_TEXT_COLOR: [u8; 4] = [248, 250, 252, 255];
 pub const ACTIVE_HIGHLIGHT_COLOR: [u8; 4] = [34, 197, 94, 255];
 pub const MUTE_BADGE_COLOR: [u8; 4] = [220, 38, 38, 255];

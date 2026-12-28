@@ -225,6 +225,48 @@ impl DeckPadApp {
                 "Showing local audio devices. Start the DeckPad engine above to apply live audio routing.",
             );
         }
+
+        #[cfg(windows)]
+        {
+            ui.add_space(12.0);
+            let apo_installed = self.is_windows_apo_installed();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                let (status_text, status_color) = if apo_installed {
+                    ("Windows Mic Injection (APO): Installed", colors::CONNECTED)
+                } else {
+                    (
+                        "Windows Mic Injection (APO): Not installed — Discord/apps won't hear sounds until installed",
+                        colors::WARNING,
+                    )
+                };
+                ui.label(RichText::new(status_text).small().color(status_color));
+                let install_label = if apo_installed {
+                    "Reinstall Mic Injection (Admin)"
+                } else {
+                    "Install Mic Injection (Admin)"
+                };
+                let install_kind = if apo_installed {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Primary
+                };
+                if theme::button(ui, install_label, install_kind, true).clicked() {
+                    self.install_windows_apo();
+                }
+                if apo_installed
+                    && theme::button(ui, "Uninstall Mic Injection", ButtonKind::Ghost, true)
+                        .clicked()
+                {
+                    self.uninstall_windows_apo();
+                }
+            });
+            ui.add_space(4.0);
+            secondary_text(
+                ui,
+                "Attaches DeckPad's audio driver (APO) to your selected microphone (or all active microphones when System default is selected) and restarts Windows Audio.",
+            );
+        }
     }
 
     fn ui_runtime_mode_settings(&mut self, ui: &mut egui::Ui) {

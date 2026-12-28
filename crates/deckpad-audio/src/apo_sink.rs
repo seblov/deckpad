@@ -6,7 +6,8 @@
 //! [`FallbackMicSink`] keeps speaker monitoring and CPAL/WASAPI playback operational
 //! across all platforms.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use deckpad_win_apo::{SharedApoMapping, apo_mapping_name, is_apo_registered_on_system};
 
@@ -231,6 +232,133 @@ impl MicInjectionSink for WindowsApoSink {
     }
 }
 
+/// Lazy-attaching Windows APO sink for non-elevated user-session daemons.
+///
+/// On Windows, creating a `Global\` file mapping requires `SeCreateGlobalPrivilege`,
+/// which `audiodg.exe` holds when `LockForProcess` runs on a capture endpoint, while
+/// a non-elevated `deckpad-daemon` can `OpenFileMappingW` it once created. This sink
+/// retries `SharedApoMapping::open` periodically and dynamically converts PCM to the
+/// APO's locked sample rate and channel count.
+pub struct LazyWindowsApoSink {
+    primary_name: String,
+    fallback_name: String,
+    mapping: Mutex<Option<SharedApoMapping>>,
+    last_attempt: Mutex<Option<Instant>>,
+    fallback_rate: u32,
+    fallback_channels: u16,
+}
+
+impl LazyWindowsApoSink {
+    pub fn new(endpoint_guid: Option<&str>, sample_rate: u32, channels: u16) -> Self {
+        let primary_name = apo_mapping_name(endpoint_guid);
+        let fallback_name = apo_mapping_name(None);
+        let initial = SharedApoMapping::open(&primary_name)
+            .ok()
+            .or_else(|| SharedApoMapping::open(&fallback_name).ok());
+        Self {
+            primary_name,
+            fallback_name,
+            mapping: Mutex::new(initial),
+            last_attempt: Mutex::new(None),
+            fallback_rate: sample_rate.max(1),
+            fallback_channels: channels.max(1),
+        }
+    }
+
+    fn with_mapping<R>(&self, f: impl FnOnce(&SharedApoMapping) -> R) -> Option<R> {
+        let mut guard = self.mapping.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.is_none() {
+            let mut last = self.last_attempt.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            let should_try = last
+                .map(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(250))
+                .unwrap_or(true);
+            if should_try {
+                *last = Some(now);
+                *guard = SharedApoMapping::open(&self.primary_name)
+                    .ok()
+                    .or_else(|| SharedApoMapping::open(&self.fallback_name).ok());
+            }
+        }
+        guard.as_ref().map(f)
+    }
+}
+
+impl MicInjectionSink for LazyWindowsApoSink {
+    fn mode(&self) -> MicInjectionMode {
+        MicInjectionMode::WindowsApo {
+            mapping_name: self.primary_name.clone(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.with_mapping(|m| m.header().sample_rate().max(1))
+            .unwrap_or(self.fallback_rate)
+    }
+
+    fn channels(&self) -> u16 {
+        self.with_mapping(|m| m.header().channels().max(1))
+            .unwrap_or(self.fallback_channels)
+    }
+
+    fn update_control(&self, control: MicControlState) {
+        self.with_mapping(|mapping| {
+            let header = mapping.header();
+            let was_active = header.is_active();
+            header.set_block_voice(control.block_voice);
+            header.set_mic_amp_db(control.mic_amp_db);
+            header.set_sound_gain(control.sound_gain);
+            header.set_active(control.active);
+            if was_active != control.active {
+                header.bump_sequence();
+            }
+        });
+    }
+
+    fn push_interleaved(&self, samples: &[f32], sample_rate: u32, channels: u16) -> usize {
+        if samples.is_empty() || sample_rate == 0 || channels == 0 {
+            return 0;
+        }
+        self.with_mapping(|mapping| {
+            let target_rate = mapping.header().sample_rate().max(1);
+            let target_channels = mapping.header().channels().max(1);
+            let rate_converted: std::borrow::Cow<'_, [f32]> = if sample_rate == target_rate {
+                std::borrow::Cow::Borrowed(samples)
+            } else {
+                std::borrow::Cow::Owned(resample_interleaved(
+                    samples,
+                    channels,
+                    sample_rate,
+                    target_rate,
+                ))
+            };
+            let channel_converted: std::borrow::Cow<'_, [f32]> = if channels == target_channels {
+                rate_converted
+            } else {
+                std::borrow::Cow::Owned(convert_channels_interleaved(
+                    &rate_converted,
+                    channels,
+                    target_channels,
+                ))
+            };
+            mapping.push_samples(&channel_converted)
+        })
+        .unwrap_or(0)
+    }
+
+    fn deactivate(&self) {
+        if let Ok(guard) = self.mapping.lock()
+            && let Some(mapping) = guard.as_ref()
+        {
+            let header = mapping.header();
+            if header.is_active() {
+                header.set_active(false);
+                header.bump_sequence();
+            }
+        }
+    }
+}
+
 /// Inert CPAL/WASAPI fallback sink used when the Windows APO is unavailable or on non-Windows.
 #[derive(Debug, Clone)]
 pub struct FallbackMicSink {
@@ -370,16 +498,16 @@ pub fn create_windows_apo_sink_with_probe(
         }
         match WindowsApoSink::for_endpoint(endpoint_guid, sample_rate, channels) {
             Ok(sink) => Ok(Arc::new(sink)),
-            Err(err) => {
-                if allow_fallback {
-                    Ok(Arc::new(FallbackMicSink::new(
-                        format!("Windows APO transport unavailable ({err}); using CPAL/WASAPI fallback"),
-                        sample_rate,
-                        channels,
-                    )))
-                } else {
-                    Err(err)
-                }
+            Err(_) => {
+                // Non-elevated user-session daemons cannot create `Global\` mappings,
+                // or `audiodg.exe` has not locked the capture endpoint yet. Keep a
+                // lazy-attaching APO sink armed so audio streams the instant an app
+                // opens the microphone.
+                Ok(Arc::new(LazyWindowsApoSink::new(
+                    endpoint_guid,
+                    sample_rate,
+                    channels,
+                )))
             }
         }
     }

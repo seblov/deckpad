@@ -744,7 +744,27 @@ impl DeckPadApoObject {
             }
             Err(_) => return APOERR_INVALID_CONNECTION_FORMAT,
         };
-        let mapping = SharedApoMapping::open(&apo_mapping_name(state.endpoint_guid.as_deref())).ok();
+        // First try an endpoint-specific mapping (for per-device or isolated tests),
+        // then create or open the canonical `Global\DeckPadApo` mapping. Inside
+        // `audiodg.exe` (LOCAL SERVICE), we hold `SeCreateGlobalPrivilege` so creating
+        // the `Global\` mapping with a permissive NULL DACL lets a non-elevated
+        // `deckpad-daemon` open it without admin privileges.
+        let default_capacity = ((u64::from(in_format.sample_rate.max(1))
+            * u64::from(in_format.channels.max(1))
+            / 4)
+            .max(256))
+            .min(u64::from(u32::MAX)) as u32;
+        let mapping = SharedApoMapping::open(&apo_mapping_name(state.endpoint_guid.as_deref()))
+            .ok()
+            .or_else(|| {
+                SharedApoMapping::create_or_open(
+                    &apo_mapping_name(None),
+                    in_format.sample_rate,
+                    in_format.channels,
+                    default_capacity,
+                )
+                .ok()
+            });
         // SAFETY: COM contract serializes LockForProcess/UnlockForProcess against
         // APOProcess; no RT call is in flight while the runtime state is installed.
         unsafe { *self.runtime.get() = Some(ApoRuntime { processor, mapping }) };

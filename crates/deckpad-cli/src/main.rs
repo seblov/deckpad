@@ -1,3 +1,5 @@
+mod apo;
+
 use std::io::{Read, Write};
 
 use anyhow::{Context, Result};
@@ -85,6 +87,11 @@ enum Command {
         #[arg(long)]
         install: bool,
     },
+    /// Manage Windows APO microphone injection (install, uninstall, status).
+    Apo {
+        #[command(subcommand)]
+        action: apo::ApoCommand,
+    },
 }
 
 impl Command {
@@ -116,7 +123,7 @@ impl Command {
             Command::PushDeck { deck_id } => DaemonCommand::PushDeckToHardware { deck_id },
             Command::ResetDeck { deck_id } => DaemonCommand::ResetPhysicalDeck { deck_id },
             Command::Config => DaemonCommand::GetConfig,
-            Command::Update { .. } => return None,
+            Command::Update { .. } | Command::Apo { .. } => return None,
         })
     }
 }
@@ -314,6 +321,9 @@ fn main() -> Result<()> {
 
     if let Command::Update { install } = command {
         return run_update(install, json);
+    }
+    if let Command::Apo { action } = command {
+        return apo::run_apo_command(action);
     }
 
     let command = command

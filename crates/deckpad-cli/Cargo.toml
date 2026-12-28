@@ -9,5 +9,6 @@ repository.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 deckpad-core.workspace = true
+deckpad-win-apo = { path = "../deckpad-win-apo" }
 serde_json.workspace = true
 uuid.workspace = true

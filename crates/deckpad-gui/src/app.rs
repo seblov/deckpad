@@ -398,6 +398,23 @@ impl Drop for DeckPadApp {
     }
 }
 
+fn resolve_cli_binary() -> PathBuf {
+    let binary_name = if cfg!(windows) {
+        "deckpad-cli.exe"
+    } else {
+        "deckpad-cli"
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(binary_name);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(binary_name)
+}
+
 fn resolve_daemon_binary() -> PathBuf {
     let binary_name = if cfg!(windows) {
         "deckpad-daemon.exe"
@@ -605,6 +622,114 @@ impl DeckPadApp {
         self.audio_error = None;
         self.last_status_poll = None;
         self.settings_loaded = false;
+    }
+
+    /// Returns whether DeckPad's Windows APO mic injection COM class is registered.
+    pub fn is_windows_apo_installed(&self) -> bool {
+        #[cfg(windows)]
+        {
+            deckpad_win_apo::is_apo_registered_on_system()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Launch elevated `deckpad-cli apo install` (triggers Windows UAC) to register
+    /// `deckpad_win_apo.dll`, attach it to active microphones, and restart Windows Audio.
+    pub fn install_windows_apo(&mut self) {
+        #[cfg(windows)]
+        {
+            let cli = resolve_cli_binary();
+            let cli_str = cli.to_string_lossy().replace('\'', "''");
+            let mut arg_list = vec!["'apo'".to_string(), "'install'".to_string()];
+            if let Some(dev) = self
+                .config
+                .audio
+                .input_device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                arg_list.push("'--device'".to_string());
+                arg_list.push(format!("'{}'", dev.replace('\'', "''")));
+            }
+            let ps = format!(
+                "Start-Process -FilePath '{}' -ArgumentList @({}) -Verb RunAs -Wait",
+                cli_str,
+                arg_list.join(",")
+            );
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+            match cmd.status() {
+                Ok(status) if status.success() => {
+                    if self.is_windows_apo_installed() {
+                        self.apply_audio_devices();
+                        self.settings_status =
+                            "Windows Mic Injection (APO) installed! Restart Discord/voice apps if already open."
+                                .into();
+                    } else {
+                        self.settings_status =
+                            "Could not verify Windows Mic Injection (APO) installation (UAC cancelled or failed)."
+                                .into();
+                    }
+                }
+                Ok(_) => {
+                    self.settings_status =
+                        "Could not install Windows Mic Injection (APO) — UAC prompt was cancelled or failed."
+                            .into();
+                }
+                Err(err) => {
+                    self.settings_status =
+                        format!("Could not launch elevated APO installer: {err}");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.settings_status = "Windows APO mic injection is only used on Windows.".into();
+        }
+    }
+
+    /// Launch elevated `deckpad-cli apo uninstall` (triggers Windows UAC) to restore
+    /// original microphone FX and unregister `deckpad_win_apo.dll`.
+    pub fn uninstall_windows_apo(&mut self) {
+        #[cfg(windows)]
+        {
+            let cli = resolve_cli_binary();
+            let cli_str = cli.to_string_lossy().replace('\'', "''");
+            let ps = format!(
+                "Start-Process -FilePath '{cli_str}' -ArgumentList @('apo','uninstall') -Verb RunAs -Wait"
+            );
+            let mut cmd = Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps]);
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+            match cmd.status() {
+                Ok(status) if status.success() => {
+                    self.apply_audio_devices();
+                    self.settings_status =
+                        "Windows Mic Injection (APO) uninstalled and original audio FX restored."
+                            .into();
+                }
+                Ok(_) => {
+                    self.settings_status =
+                        "Could not uninstall Windows Mic Injection (APO) — UAC cancelled or failed."
+                            .into();
+                }
+                Err(err) => {
+                    self.settings_status =
+                        format!("Could not launch elevated APO uninstaller: {err}");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.settings_status = "Windows APO mic injection is only used on Windows.".into();
+        }
     }
 
     /// Switch between running the engine with the GUI (`AppManaged`) or as a persistent
