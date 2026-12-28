@@ -483,6 +483,33 @@ mod win_pipe {
     const ERROR_PIPE_CONNECTED: i32 = 535;
     const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
 
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn InitializeSecurityDescriptor(
+            p_security_descriptor: *mut core::ffi::c_void,
+            dw_revision: u32,
+        ) -> i32;
+        fn SetSecurityDescriptorDacl(
+            p_security_descriptor: *mut core::ffi::c_void,
+            b_dacl_present: i32,
+            p_dacl: *const core::ffi::c_void,
+            b_dacl_defaulted: i32,
+        ) -> i32;
+    }
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut core::ffi::c_void,
+        b_inherit_handle: i32,
+    }
+
+    /// 64-byte buffer matching `SECURITY_DESCRIPTOR` (40 bytes on x64, 20 on x86).
+    #[repr(C, align(8))]
+    struct RawSecurityDescriptor([u8; 64]);
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateNamedPipeW(
@@ -543,6 +570,28 @@ mod win_pipe {
         } else {
             PIPE_TYPE_BYTE | PIPE_WAIT
         };
+        // Use a permissive NULL DACL so normal-user GUI/CLI/Remote-Control clients can
+        // connect even if deckpad-daemon was started elevated (e.g. by an installer or service).
+        let mut sd = RawSecurityDescriptor([0u8; 64]);
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: sd.0.as_mut_ptr().cast(),
+            b_inherit_handle: 0,
+        };
+        let sa_ptr = unsafe {
+            let init_ok = InitializeSecurityDescriptor(
+                sa.lp_security_descriptor,
+                SECURITY_DESCRIPTOR_REVISION,
+            ) != 0;
+            let dacl_ok = init_ok
+                && SetSecurityDescriptorDacl(sa.lp_security_descriptor, 1, ptr::null(), 0) != 0;
+            if dacl_ok {
+                (&mut sa as *mut SecurityAttributes).cast()
+            } else {
+                ptr::null_mut()
+            }
+        };
+
         let handle = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
@@ -552,7 +601,7 @@ mod win_pipe {
                 buffer_size,
                 buffer_size,
                 0,
-                ptr::null_mut(),
+                sa_ptr,
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {

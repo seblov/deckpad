@@ -81,7 +81,7 @@ begin
 end;
 
 [Run]
-Filename: "{app}\deckpad-daemon.exe"; Description: "Start DeckPad daemon"; Flags: nowait runhidden skipifsilent
-Filename: "{app}\deckpad-gui.exe"; Description: "{cm:LaunchProgram,DeckPad}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\deckpad-daemon.exe"; Description: "Start DeckPad daemon"; Flags: nowait runhidden skipifsilent runasoriginaluser
+Filename: "{app}\deckpad-gui.exe"; Description: "{cm:LaunchProgram,DeckPad}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\deckpad-daemon.exe"; Flags: nowait skipifnotsilent runhidden runasoriginaluser
 Filename: "{app}\deckpad-gui.exe"; Flags: nowait skipifnotsilent runasoriginaluser

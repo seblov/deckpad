@@ -572,7 +572,15 @@ impl DeckPadApp {
                         return true;
                     }
                 }
-                self.notice = "Engine started, waiting for IPC connection.".into();
+                if self
+                    .ipc
+                    .last_error()
+                    .is_some_and(|err| err.to_ascii_lowercase().contains("access is denied"))
+                {
+                    self.notice = "Engine IPC access denied — stop the elevated deckpad-daemon process and click Start Engine again.".into();
+                } else {
+                    self.notice = "Engine started, waiting for IPC connection.".into();
+                }
                 false
             }
             Err(err) => {
@@ -2089,6 +2097,17 @@ impl DeckPadApp {
     /// Poll daemon status at most once per [`DAEMON_STATUS_POLL_INTERVAL`] while connected.
     pub fn poll_daemon_status(&mut self, now: Instant) -> bool {
         if !self.ipc.is_connected() {
+            if self.managed_daemon.is_some()
+                && !self.last_status_poll.is_some_and(|last| {
+                    now.saturating_duration_since(last) < DAEMON_STATUS_POLL_INTERVAL
+                })
+            {
+                self.last_status_poll = Some(now);
+                if self.reconnect_daemon() {
+                    self.notice.clear();
+                    return true;
+                }
+            }
             return false;
         }
         if self
