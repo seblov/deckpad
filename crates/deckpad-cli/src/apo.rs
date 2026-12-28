@@ -161,67 +161,308 @@ Get-ChildItem $cap -ErrorAction SilentlyContinue | ForEach-Object {
     }
 
     /// Grant Administrators full control on `MMDevices\Audio\Capture\{guid}\FxProperties`
-    /// (which Windows normally assigns to `TrustedInstaller`).
+    /// (which Windows normally restricts to `TrustedInstaller`).
+    ///
+    /// Uses native `advapi32` `AdjustTokenPrivileges` (`SeTakeOwnershipPrivilege` +
+    /// `SeRestorePrivilege`) and `SetNamedSecurityInfoW` so we never need `KEY_WRITE`
+    /// before taking ownership and updating the DACL.
     fn ensure_fx_key_writable(guid: &str) -> Result<()> {
         let clean_guid: String = guid
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '{' | '}' | '-'))
             .collect();
-        let script = format!(
-            r#"
-$ErrorActionPreference = 'Stop'
-$subkey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{clean_guid}\FxProperties'
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public class PrivHelper {{
-    [DllImport("advapi32.dll", ExactSpelling=true, SetLastError=true)]
-    static extern bool AdjustTokenPrivileges(IntPtr htok, bool disall, ref TokPriv1Luid newst, int len, IntPtr prev, IntPtr relen);
-    [DllImport("advapi32.dll", ExactSpelling=true, SetLastError=true)]
-    static extern bool OpenProcessToken(IntPtr h, int acc, ref IntPtr phtok);
-    [DllImport("advapi32.dll", SetLastError=true)]
-    static extern bool LookupPrivilegeValue(string host, string name, ref long pluid);
-    [StructLayout(LayoutKind.Sequential, Pack=1)]
-    struct TokPriv1Luid {{ public int Count; public long Luid; public int Attr; }}
-    public static void Enable(string priv) {{
-        IntPtr htok = IntPtr.Zero;
-        OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, 0x28, ref htok);
-        TokPriv1Luid tp; tp.Count = 1; tp.Luid = 0; tp.Attr = 2;
-        LookupPrivilegeValue(null, priv, ref tp.Luid);
-        AdjustTokenPrivileges(htok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
-    }}
-}}
-"@
-[PrivHelper]::Enable('SeTakeOwnershipPrivilege')
-[PrivHelper]::Enable('SeRestorePrivilege')
-$admin = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
-$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($subkey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership)
-if ($null -eq $key) {{
-    $parent = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{clean_guid}', $true)
-    if ($parent) {{ $parent.CreateSubKey('FxProperties') | Out-Null; $parent.Close() }}
-    exit 0
-}}
-$acl = $key.GetAccessControl()
-$acl.SetOwner($admin)
-$key.SetAccessControl($acl)
-$key.Close()
-
-$key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($subkey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ChangePermissions)
-$acl = $key.GetAccessControl()
-$rule = New-Object System.Security.AccessControl.RegistryAccessRule($admin, [System.Security.AccessControl.RegistryRights]::FullControl, [System.Security.AccessControl.InheritanceFlags]::ContainerInherit, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)
-$acl.SetAccessRule($rule)
-$key.SetAccessControl($acl)
-$key.Close()
-"#
+        let parent_path = format!(
+            r"MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{clean_guid}"
         );
-        let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .status()
-            .context("failed to run PowerShell ACL helper for FxProperties")?;
-        if !status.success() {
-            bail!("failed to take ownership of FxProperties for {clean_guid} (run as Administrator)");
-        }
+        let fx_path = format!(r"{parent_path}\FxProperties");
+        win_reg_acl::grant_admins_full_control(&parent_path)?;
+        // FxProperties may not exist yet on some virtual mics; ignore ERROR_FILE_NOT_FOUND
+        // because granting Administrators full control on the parent allows creating it.
+        win_reg_acl::grant_admins_full_control_if_exists(&fx_path)?;
         Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    mod win_reg_acl {
+        use anyhow::{Result, bail};
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        type Handle = *mut c_void;
+        type PsId = *mut c_void;
+        type Pacl = *mut c_void;
+
+        const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+        const SE_REGISTRY_KEY: u32 = 4;
+        const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+        const SET_ACCESS: u32 = 2;
+        const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
+        const TRUSTEE_IS_SID: u32 = 0;
+        const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
+        const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
+        const ERROR_SUCCESS: u32 = 0;
+        const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+        #[repr(C)]
+        struct Luid {
+            low_part: u32,
+            high_part: i32,
+        }
+
+        #[repr(C)]
+        struct LuidAndAttributes {
+            luid: Luid,
+            attributes: u32,
+        }
+
+        #[repr(C)]
+        struct TokenPrivileges {
+            privilege_count: u32,
+            privileges: [LuidAndAttributes; 1],
+        }
+
+        #[repr(C)]
+        struct TrusteeW {
+            p_multiple_trustee: *mut TrusteeW,
+            multiple_trustee_operation: u32,
+            trustee_form: u32,
+            trustee_type: u32,
+            ptstr_name: *mut c_void,
+        }
+
+        #[repr(C)]
+        struct ExplicitAccessW {
+            grf_access_permissions: u32,
+            grf_access_mode: u32,
+            grf_inheritance: u32,
+            trustee: TrusteeW,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> Handle;
+            fn CloseHandle(h: Handle) -> i32;
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn OpenProcessToken(
+                process_handle: Handle,
+                desired_access: u32,
+                token_handle: *mut Handle,
+            ) -> i32;
+            fn LookupPrivilegeValueW(
+                lp_system_name: *const u16,
+                lp_name: *const u16,
+                lp_luid: *mut Luid,
+            ) -> i32;
+            fn AdjustTokenPrivileges(
+                token_handle: Handle,
+                disable_all: i32,
+                new_state: *const TokenPrivileges,
+                buffer_length: u32,
+                previous_state: *mut c_void,
+                return_length: *mut u32,
+            ) -> i32;
+            fn CreateWellKnownSid(
+                well_known_sid_type: u32,
+                domain_sid: PsId,
+                p_sid: PsId,
+                cb_sid: *mut u32,
+            ) -> i32;
+            fn GetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                ppsid_owner: *mut PsId,
+                ppsid_group: *mut PsId,
+                pp_dacl: *mut Pacl,
+                pp_sacl: *mut Pacl,
+                pp_security_descriptor: *mut *mut c_void,
+            ) -> u32;
+            fn SetEntriesInAclW(
+                c_count_of_explicit_entries: u32,
+                p_list_of_explicit_entries: *const ExplicitAccessW,
+                old_acl: Pacl,
+                new_acl: *mut Pacl,
+            ) -> u32;
+            fn SetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                psid_owner: PsId,
+                psid_group: PsId,
+                p_dacl: Pacl,
+                p_sacl: Pacl,
+            ) -> u32;
+        }
+
+        fn wide_z(s: &str) -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        fn enable_privilege(name: &str) {
+            unsafe {
+                let mut token: Handle = ptr::null_mut();
+                if OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                ) == 0
+                {
+                    return;
+                }
+                let mut luid = Luid {
+                    low_part: 0,
+                    high_part: 0,
+                };
+                let name_w = wide_z(name);
+                if LookupPrivilegeValueW(ptr::null(), name_w.as_ptr(), &mut luid) != 0 {
+                    let tp = TokenPrivileges {
+                        privilege_count: 1,
+                        privileges: [LuidAndAttributes {
+                            luid,
+                            attributes: SE_PRIVILEGE_ENABLED,
+                        }],
+                    };
+                    let _ = AdjustTokenPrivileges(
+                        token,
+                        0,
+                        &tp,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
+                }
+                CloseHandle(token);
+            }
+        }
+
+        fn builtin_admins_sid() -> Result<Vec<u8>> {
+            let mut size: u32 = 68;
+            let mut buf = vec![0u8; size as usize];
+            let ok = unsafe {
+                CreateWellKnownSid(
+                    WIN_BUILTIN_ADMINISTRATORS_SID,
+                    ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            if ok == 0 {
+                bail!("CreateWellKnownSid(Administrators) failed");
+            }
+            buf.truncate(size as usize);
+            Ok(buf)
+        }
+
+        pub fn grant_admins_full_control(object_path: &str) -> Result<()> {
+            grant_impl(object_path, false)
+        }
+
+        pub fn grant_admins_full_control_if_exists(object_path: &str) -> Result<()> {
+            grant_impl(object_path, true)
+        }
+
+        fn grant_impl(object_path: &str, ignore_missing: bool) -> Result<()> {
+            enable_privilege("SeTakeOwnershipPrivilege");
+            enable_privilege("SeRestorePrivilege");
+
+            let mut sid = builtin_admins_sid()?;
+            let sid_ptr: PsId = sid.as_mut_ptr().cast();
+            let path_w = wide_z(object_path);
+
+            // Step 1: Take ownership (only requires SeTakeOwnershipPrivilege, never KEY_WRITE).
+            let owner_err = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_REGISTRY_KEY,
+                    OWNER_SECURITY_INFORMATION,
+                    sid_ptr,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if owner_err == ERROR_FILE_NOT_FOUND && ignore_missing {
+                return Ok(());
+            }
+            if owner_err != ERROR_SUCCESS {
+                bail!(
+                    "failed to take ownership of {object_path} (Win32 error {owner_err}; run as Administrator)"
+                );
+            }
+
+            // Step 2: Read existing DACL, add Administrators FullControl, and apply it.
+            let mut old_dacl: Pacl = ptr::null_mut();
+            let mut sd: *mut c_void = ptr::null_mut();
+            let get_err = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_REGISTRY_KEY,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut old_dacl,
+                    ptr::null_mut(),
+                    &mut sd,
+                )
+            };
+            if get_err != ERROR_SUCCESS {
+                bail!("GetNamedSecurityInfoW failed on {object_path} (Win32 error {get_err})");
+            }
+
+            let ea = ExplicitAccessW {
+                grf_access_permissions: KEY_ALL_ACCESS,
+                grf_access_mode: SET_ACCESS,
+                grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                trustee: TrusteeW {
+                    p_multiple_trustee: ptr::null_mut(),
+                    multiple_trustee_operation: 0,
+                    trustee_form: TRUSTEE_IS_SID,
+                    trustee_type: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    ptstr_name: sid_ptr,
+                },
+            };
+            let mut new_dacl: Pacl = ptr::null_mut();
+            let acl_err = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            if acl_err != ERROR_SUCCESS {
+                bail!("SetEntriesInAclW failed on {object_path} (Win32 error {acl_err})");
+            }
+
+            let dacl_err = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_REGISTRY_KEY,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    new_dacl,
+                    ptr::null_mut(),
+                )
+            };
+            if !new_dacl.is_null() {
+                unsafe { LocalFree(new_dacl) };
+            }
+            if dacl_err != ERROR_SUCCESS {
+                bail!(
+                    "SetNamedSecurityInfoW(DACL) failed on {object_path} (Win32 error {dacl_err})"
+                );
+            }
+            Ok(())
+        }
     }
 
     fn restart_windows_audio() -> Result<()> {
