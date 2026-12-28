@@ -17,7 +17,8 @@ use std::sync::{Mutex, MutexGuard};
 use crate::com::{
     CLSID_DECKPAD_APO, E_INVALIDARG, E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, Guid,
     IID_IAUDIOPROCESSINGOBJECTCONFIGURATION_GUID, IID_IAUDIOPROCESSINGOBJECTRT_GUID,
-    IID_IAUDIOPROCESSINGOBJECT_GUID, IID_IAUDIOSYSTEMEFFECTS_GUID, IID_IUNKNOWN_GUID, S_OK,
+    IID_IAUDIOPROCESSINGOBJECT_GUID, IID_IAUDIOSYSTEMEFFECTS2_GUID, IID_IAUDIOSYSTEMEFFECTS_GUID,
+    IID_IUNKNOWN_GUID, S_OK,
 };
 use crate::processor::{ApoProcessor, BufferFlag};
 use crate::protocol::ApoError;
@@ -200,6 +201,7 @@ type QueryInterfaceFn =
 type AddRefFn = unsafe extern "system" fn(*mut c_void) -> u32;
 type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
 
+#[cfg(test)]
 #[repr(C)]
 struct IUnknownVtbl {
     query_interface: QueryInterfaceFn,
@@ -279,8 +281,21 @@ struct RtInterface {
 }
 
 #[repr(C)]
+struct IAudioSystemEffects2Vtbl {
+    query_interface: QueryInterfaceFn,
+    add_ref: AddRefFn,
+    release: ReleaseFn,
+    get_effects_list: unsafe extern "system" fn(
+        *mut c_void,
+        *mut *mut Guid,
+        *mut u32,
+        *mut c_void,
+    ) -> i32,
+}
+
+#[repr(C)]
 struct EffectsInterface {
-    vtbl: *const IUnknownVtbl,
+    vtbl: *const IAudioSystemEffects2Vtbl,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -595,7 +610,7 @@ impl DeckPadApoObject {
             ptr::addr_of!(self.config).cast_mut().cast::<c_void>()
         } else if iid == IID_IAUDIOPROCESSINGOBJECTRT_GUID {
             ptr::addr_of!(self.rt).cast_mut().cast::<c_void>()
-        } else if iid == IID_IAUDIOSYSTEMEFFECTS_GUID {
+        } else if iid == IID_IAUDIOSYSTEMEFFECTS_GUID || iid == IID_IAUDIOSYSTEMEFFECTS2_GUID {
             ptr::addr_of!(self.effects).cast_mut().cast::<c_void>()
         } else {
             return E_NOINTERFACE;
@@ -1164,10 +1179,31 @@ static RT_VTBL: IAudioProcessingObjectRTVtbl = IAudioProcessingObjectRTVtbl {
     calc_output_frames: rt_calc_output_frames,
 };
 
-static SYSTEM_EFFECTS_VTBL: IUnknownVtbl = IUnknownVtbl {
+unsafe extern "system" fn effects_get_effects_list(
+    this: *mut c_void,
+    pp_effects_ids: *mut *mut Guid,
+    pc_effects: *mut u32,
+    _event: *mut c_void,
+) -> i32 {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pp_effects_ids.is_null() || pc_effects.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: both out-pointers were validated non-null above.
+    unsafe {
+        *pp_effects_ids = ptr::null_mut();
+        *pc_effects = 0;
+    }
+    S_OK
+}
+
+static SYSTEM_EFFECTS_VTBL: IAudioSystemEffects2Vtbl = IAudioSystemEffects2Vtbl {
     query_interface: effects_query_interface,
     add_ref: effects_add_ref,
     release: effects_release,
+    get_effects_list: effects_get_effects_list,
 };
 
 #[cfg(test)]
@@ -1671,6 +1707,32 @@ mod tests {
             },
             S_OK
         );
+        let mut effects2: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                (apo_vtbl.query_interface)(apo, &IID_IAUDIOSYSTEMEFFECTS2_GUID, &mut effects2)
+            },
+            S_OK
+        );
+        assert_eq!(effects2, effects);
+        let effects2_vtbl =
+            unsafe { &**(effects2.cast::<*const IAudioSystemEffects2Vtbl>()) };
+        let mut effects_ids: *mut Guid = ptr::dangling_mut();
+        let mut num_effects = 99u32;
+        assert_eq!(
+            unsafe {
+                (effects2_vtbl.get_effects_list)(
+                    effects2,
+                    &mut effects_ids,
+                    &mut num_effects,
+                    ptr::null_mut(),
+                )
+            },
+            S_OK
+        );
+        assert!(effects_ids.is_null());
+        assert_eq!(num_effects, 0);
+        assert_eq!(unsafe { release_unknown(effects2) }, 6);
         assert_ne!(config, apo);
         assert_ne!(rt, apo);
         assert_ne!(effects, apo);

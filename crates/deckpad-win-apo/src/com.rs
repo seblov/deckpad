@@ -89,6 +89,14 @@ pub const IID_IAUDIOSYSTEMEFFECTS_GUID: Guid = Guid::new(
     [0x8A, 0x9D, 0x6B, 0x98, 0x52, 0x1F, 0xA7, 0x5B],
 );
 
+/// `IID_IAudioSystemEffects2` = `{BAFE99D2-7436-44CE-9E0E-4D89AFBFFF56}` (required for SFX/MFX/EFX APOs on Windows 8.1/10/11).
+pub const IID_IAUDIOSYSTEMEFFECTS2_GUID: Guid = Guid::new(
+    0xBAFE_99D2,
+    0x7436,
+    0x44CE,
+    [0x9E, 0x0E, 0x4D, 0x89, 0xAF, 0xBF, 0xFF, 0x56],
+);
+
 static LIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
 
