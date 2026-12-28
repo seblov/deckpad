@@ -62,7 +62,8 @@ pub fn dispatch_ipc(state: &mut DaemonState, command: DaemonCommand) -> DaemonRe
         DaemonCommand::SetAudioDevices {
             input_device,
             output_device,
-        } => match set_audio_devices(state, input_device, output_device) {
+            mic_output_device,
+        } => match set_audio_devices(state, input_device, output_device, mic_output_device) {
             Ok(()) => DaemonResponse::Ok,
             Err(err) => DaemonResponse::Error(err),
         },
@@ -290,16 +291,25 @@ fn set_audio_devices(
     state: &mut DaemonState,
     input_device: Option<String>,
     output_device: Option<String>,
+    mic_output_device: Option<String>,
 ) -> Result<(), String> {
     let Some(backend) = state.cpal_backend.clone() else {
         state.config.audio.input_device = input_device;
         state.config.audio.output_device = output_device;
+        state.config.audio.mic_output_device = mic_output_device;
         state.save_config();
         return Ok(());
     };
     let input_changed = state.config.audio.input_device != input_device;
-    let should_reprobe_mic = input_changed || !state.mic_injection_mode().is_apo();
-    let candidate_sink = if should_reprobe_mic {
+    let mic_output_changed = state.config.audio.mic_output_device != mic_output_device;
+    let mic_out_trimmed = mic_output_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let should_reprobe_mic = input_changed
+        || mic_output_changed
+        || (mic_out_trimmed.is_none() && !state.mic_injection_mode().is_apo());
+    let candidate_sink: Option<Arc<dyn deckpad_audio::MicInjectionSink>> = if should_reprobe_mic {
         let (sample_rate, channels) = {
             let engine = state
                 .playback_engine
@@ -308,20 +318,33 @@ fn set_audio_devices(
             let cfg = engine.config();
             (cfg.sample_rate.max(1), cfg.channels.max(1))
         };
-        match deckpad_audio::create_windows_apo_sink_or_fallback(
-            input_device.as_deref(),
-            sample_rate,
-            channels,
-            state.config.audio.windows_allow_virtual_fallback,
-        ) {
-            Ok(sink) => Some(sink),
-            Err(err) => {
-                warn!(
-                    input_device = ?input_device,
-                    error = %err,
-                    "failed to build microphone injection sink for new input device"
-                );
-                None
+        if let Some(mic_out) = mic_out_trimmed {
+            match deckpad_audio::CpalVirtualOutputSink::open(mic_out, sample_rate, channels) {
+                Ok(sink) => Some(Arc::new(sink)),
+                Err(err) => {
+                    let message = format!(
+                        "failed to open mic / virtual output device '{mic_out}': {err}"
+                    );
+                    state.audio_error = Some(message.clone());
+                    return Err(message);
+                }
+            }
+        } else {
+            match deckpad_audio::create_windows_apo_sink_or_fallback(
+                input_device.as_deref(),
+                sample_rate,
+                channels,
+                state.config.audio.windows_allow_virtual_fallback,
+            ) {
+                Ok(sink) => Some(sink),
+                Err(err) => {
+                    warn!(
+                        input_device = ?input_device,
+                        error = %err,
+                        "failed to build microphone injection sink for new input device"
+                    );
+                    None
+                }
             }
         }
     } else {
@@ -351,6 +374,7 @@ fn set_audio_devices(
         Ok(()) => {
             state.config.audio.input_device = input_device;
             state.config.audio.output_device = output_device;
+            state.config.audio.mic_output_device = mic_output_device;
             if let Some(sink) = installed_sink {
                 state.mic_sink = Some(sink);
             }
@@ -880,6 +904,7 @@ mod tests {
             DaemonCommand::SetAudioDevices {
                 input_device: None,
                 output_device: Some(missing.into()),
+                mic_output_device: None,
             },
         );
         let DaemonResponse::Error(message) = response else {
@@ -934,6 +959,7 @@ mod tests {
             DaemonCommand::SetAudioDevices {
                 input_device: Some("New Mic".into()),
                 output_device: Some(missing.into()),
+                mic_output_device: None,
             },
         );
         let DaemonResponse::Error(message) = response else {
@@ -1403,6 +1429,7 @@ mod tests {
                 DaemonCommand::SetAudioDevices {
                     input_device: Some("Mic (USB)".into()),
                     output_device: Some("Speakers (USB)".into()),
+                    mic_output_device: Some("SFX (Elgato Virtual Audio)".into()),
                 }
             ),
             DaemonResponse::Ok
@@ -1422,6 +1449,7 @@ mod tests {
                 DaemonCommand::SetAudioDevices {
                     input_device: None,
                     output_device: None,
+                    mic_output_device: None,
                 }
             ),
             DaemonResponse::Ok

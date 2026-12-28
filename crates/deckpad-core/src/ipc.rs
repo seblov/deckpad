@@ -135,6 +135,8 @@ pub enum DaemonCommand {
     SetAudioDevices {
         input_device: Option<String>,
         output_device: Option<String>,
+        #[serde(default)]
+        mic_output_device: Option<String>,
     },
     GetConfig,
     UpdateConfig(AppConfig),
@@ -548,10 +550,12 @@ mod tests {
             DaemonCommand::SetAudioDevices {
                 input_device: Some("mic-1".to_string()),
                 output_device: Some("spk-1".to_string()),
+                mic_output_device: Some("SFX (Elgato Virtual Audio)".to_string()),
             },
             DaemonCommand::SetAudioDevices {
                 input_device: None,
                 output_device: None,
+                mic_output_device: None,
             },
             DaemonCommand::GetConfig,
             DaemonCommand::UpdateConfig(config),

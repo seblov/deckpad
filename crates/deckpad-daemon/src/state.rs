@@ -293,21 +293,37 @@ impl DaemonState {
         self.mic_sink = Some(sink);
     }
 
-    /// Configure the microphone injection sink from the current audio configuration
-    /// (Windows APO shared memory when registered and available, otherwise CPAL fallback).
+    /// Configure the microphone injection sink from the current audio configuration:
+    /// 1. If `mic_output_device` is configured, open a live CPAL secondary playback stream
+    ///    (e.g. Elgato Wave Link channel or VB-Cable Input) in parallel with speakers.
+    /// 2. Otherwise use Windows APO shared memory when registered, or CPAL fallback.
     pub fn configure_mic_sink(&mut self) -> Result<MicInjectionMode, String> {
         let (sample_rate, channels) = {
             let engine = self.engine();
             let cfg = engine.config();
             (cfg.sample_rate.max(1), cfg.channels.max(1))
         };
-        let sink = create_windows_apo_sink_or_fallback(
-            self.config.audio.input_device.as_deref(),
-            sample_rate,
-            channels,
-            self.config.audio.windows_allow_virtual_fallback,
-        )
-        .map_err(|err| err.to_string())?;
+        let sink: Arc<dyn MicInjectionSink> = if let Some(mic_out) = self
+            .config
+            .audio
+            .mic_output_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Arc::new(
+                deckpad_audio::CpalVirtualOutputSink::open(mic_out, sample_rate, channels)
+                    .map_err(|err| err.to_string())?,
+            )
+        } else {
+            create_windows_apo_sink_or_fallback(
+                self.config.audio.input_device.as_deref(),
+                sample_rate,
+                channels,
+                self.config.audio.windows_allow_virtual_fallback,
+            )
+            .map_err(|err| err.to_string())?
+        };
         let mode = sink.mode();
         self.attach_mic_sink(sink);
         Ok(mode)

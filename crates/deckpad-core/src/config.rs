@@ -83,6 +83,10 @@ pub struct AppConfig {
 pub struct AudioConfig {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    /// Optional secondary playback device (e.g. Elgato Wave Link channel or VB-Cable Input)
+    /// that receives mic-routed soundboard audio in parallel with `output_device`.
+    #[serde(default)]
+    pub mic_output_device: Option<String>,
     pub default_routing: RoutingTarget,
     pub playback_mode: PlaybackMode,
     pub mute_mic_during_playback: bool,
@@ -121,6 +125,7 @@ impl Default for AppConfig {
             audio: AudioConfig {
                 input_device: None,
                 output_device: None,
+                mic_output_device: None,
                 default_routing: RoutingTarget::MicAndSpeakers,
                 playback_mode: PlaybackMode::StopPrevious,
                 mute_mic_during_playback: false,

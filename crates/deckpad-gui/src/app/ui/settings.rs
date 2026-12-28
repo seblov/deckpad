@@ -30,8 +30,18 @@ fn device_dropdown(
     devices: &[IpcAudioDevice],
     selected: &mut Option<String>,
 ) {
+    device_dropdown_with_none_label(ui, id_salt, "System default", devices, selected);
+}
+
+fn device_dropdown_with_none_label(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    none_label: &str,
+    devices: &[IpcAudioDevice],
+    selected: &mut Option<String>,
+) {
     let selected_label = match selected {
-        None => "System default".to_string(),
+        None => none_label.to_string(),
         Some(selected) => devices
             .iter()
             .find(|device| device_matches_selection(device, selected))
@@ -43,7 +53,7 @@ fn device_dropdown(
         .width(340.0)
         .show_ui(ui, |ui| {
             if ui
-                .selectable_label(selected.is_none(), "System default")
+                .selectable_label(selected.is_none(), none_label)
                 .clicked()
             {
                 *selected = None;
@@ -194,7 +204,22 @@ impl DeckPadApp {
                     &mut self.config.audio.output_device,
                 );
                 ui.end_row();
+
+                field_label(ui, "Mic / Virtual output");
+                device_dropdown_with_none_label(
+                    ui,
+                    "mic_output_device",
+                    "None (use APO / disabled)",
+                    &outputs,
+                    &mut self.config.audio.mic_output_device,
+                );
+                ui.end_row();
             });
+        ui.add_space(4.0);
+        secondary_text(
+            ui,
+            "Tip: Select an Elgato Wave Link channel or VB-Cable Input as Mic / Virtual output to send soundboard audio to Discord in parallel with your headphones (no APO or admin required).",
+        );
 
         if self.audio_devices_loaded && self.audio_devices.is_empty() && self.audio_devices_error.is_none() {
             ui.add_space(6.0);

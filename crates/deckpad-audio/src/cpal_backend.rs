@@ -1,5 +1,6 @@
 //! CPAL (WASAPI / ALSA / CoreAudio) audio backend: device enumeration and live speaker output.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -8,6 +9,7 @@ use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 use crate::apo_sink::{MicControlState, MicInjectionMode, MicInjectionSink};
 use crate::backend::{AudioBackend, AudioDeviceInfo, AudioError, DeviceKind};
 use crate::decoder::{convert_channels_interleaved, resample_interleaved};
+use crate::pipewire_graph::{OverrunPolicy, PcmRingBuffer};
 use crate::playback::PlaybackEngine;
 
 /// Live OS audio backend backed by CPAL, with optional live microphone injection sink
@@ -412,6 +414,193 @@ where
             None,
         )
         .map_err(|err| AudioError::Backend(format!("failed to build output stream: {err}")))
+}
+
+/// Live microphone-routed secondary output sink backed by a dedicated CPAL playback stream
+/// (e.g. an Elgato Wave Link virtual channel or VB-Audio Virtual Cable input).
+///
+/// Receives `mic_out` PCM pushed from the primary speaker render callback via a lock-free
+/// [`PcmRingBuffer`] and plays it to `device_name` in parallel with the user's headphones.
+pub struct CpalVirtualOutputSink {
+    device_name: String,
+    sample_rate: u32,
+    channels: u16,
+    ring: Arc<PcmRingBuffer>,
+    active: Arc<AtomicBool>,
+    // Held behind a Mutex so `CpalVirtualOutputSink` is `Send + Sync` on all platforms;
+    // the real-time audio callback never acquires this lock.
+    _stream: Mutex<Option<cpal::Stream>>,
+}
+
+impl CpalVirtualOutputSink {
+    /// Open a live CPAL output stream on `device_name` to receive mic-routed soundboard audio.
+    pub fn open(
+        device_name: impl Into<String>,
+        preferred_rate: u32,
+        preferred_channels: u16,
+    ) -> Result<Self, AudioError> {
+        let device_name = device_name.into();
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() {
+            return Err(AudioError::DeviceNotFound(
+                "virtual mic output device name is empty".into(),
+            ));
+        }
+        let host = cpal::default_host();
+        let device = find_output_device(&host, trimmed)?;
+        let supported = select_output_config(&device, preferred_rate.max(1), preferred_channels.max(1))?;
+        let sample_format = supported.sample_format();
+        let config = supported.config();
+        let sample_rate = config.sample_rate.max(1);
+        let channels = config.channels.max(1);
+        // 250 ms lock-free ring buffer absorbs clock jitter between the two playback devices.
+        let capacity_frames = ((u64::from(sample_rate) * 250) / 1000).max(512) as usize;
+        let ring = Arc::new(PcmRingBuffer::new(
+            capacity_frames,
+            channels,
+            OverrunPolicy::DropNewest,
+        ));
+        let active = Arc::new(AtomicBool::new(false));
+        let stream = build_ring_output_stream(
+            &device,
+            config,
+            sample_format,
+            Arc::clone(&ring),
+            Arc::clone(&active),
+        )?;
+        stream.play().map_err(|err| {
+            AudioError::Backend(format!(
+                "failed to start virtual mic output stream on '{device_name}': {err}"
+            ))
+        })?;
+        Ok(Self {
+            device_name,
+            sample_rate,
+            channels,
+            ring,
+            active,
+            _stream: Mutex::new(Some(stream)),
+        })
+    }
+}
+
+impl Drop for CpalVirtualOutputSink {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        if let Ok(mut guard) = self._stream.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl MicInjectionSink for CpalVirtualOutputSink {
+    fn mode(&self) -> MicInjectionMode {
+        MicInjectionMode::VirtualOutput {
+            device_name: self.device_name.clone(),
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn update_control(&self, control: MicControlState) {
+        self.active.store(control.active, Ordering::Release);
+        if !control.active {
+            self.ring.clear();
+        }
+    }
+
+    fn push_interleaved(&self, samples: &[f32], sample_rate: u32, channels: u16) -> usize {
+        if samples.is_empty() || channels == 0 || sample_rate == 0 {
+            return 0;
+        }
+        self.active.store(true, Ordering::Release);
+        if sample_rate == self.sample_rate && channels == self.channels {
+            return self.ring.write_frames(samples) * usize::from(self.channels);
+        }
+        let converted = if channels == self.channels {
+            samples.to_vec()
+        } else {
+            convert_channels_interleaved(samples, channels, self.channels)
+        };
+        let resampled = if sample_rate == self.sample_rate {
+            converted
+        } else {
+            resample_interleaved(&converted, self.channels, sample_rate, self.sample_rate)
+        };
+        self.ring.write_frames(&resampled) * usize::from(self.channels)
+    }
+
+    fn deactivate(&self) {
+        self.active.store(false, Ordering::Release);
+        self.ring.clear();
+    }
+}
+
+fn build_ring_output_stream(
+    device: &cpal::Device,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    ring: Arc<PcmRingBuffer>,
+    active: Arc<AtomicBool>,
+) -> Result<cpal::Stream, AudioError> {
+    match sample_format {
+        SampleFormat::F32 => build_typed_ring_stream::<f32>(device, config, ring, active),
+        SampleFormat::F64 => build_typed_ring_stream::<f64>(device, config, ring, active),
+        SampleFormat::I16 => build_typed_ring_stream::<i16>(device, config, ring, active),
+        SampleFormat::U16 => build_typed_ring_stream::<u16>(device, config, ring, active),
+        SampleFormat::I32 => build_typed_ring_stream::<i32>(device, config, ring, active),
+        SampleFormat::U32 => build_typed_ring_stream::<u32>(device, config, ring, active),
+        SampleFormat::I8 => build_typed_ring_stream::<i8>(device, config, ring, active),
+        SampleFormat::U8 => build_typed_ring_stream::<u8>(device, config, ring, active),
+        SampleFormat::I64 => build_typed_ring_stream::<i64>(device, config, ring, active),
+        SampleFormat::U64 => build_typed_ring_stream::<u64>(device, config, ring, active),
+        SampleFormat::I24 => build_typed_ring_stream::<cpal::I24>(device, config, ring, active),
+        SampleFormat::U24 => build_typed_ring_stream::<cpal::U24>(device, config, ring, active),
+        other => Err(AudioError::Backend(format!(
+            "unsupported virtual output sample format: {other}"
+        ))),
+    }
+}
+
+fn build_typed_ring_stream<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    ring: Arc<PcmRingBuffer>,
+    active: Arc<AtomicBool>,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let mut scratch: Vec<f32> = Vec::new();
+    device
+        .build_output_stream::<T, _, _>(
+            config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                if !active.load(Ordering::Acquire) {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                }
+                if scratch.len() < data.len() {
+                    scratch.resize(data.len(), 0.0);
+                }
+                let buf = &mut scratch[..data.len()];
+                ring.read_frames_or_silence(buf);
+                for (dst, &src) in data.iter_mut().zip(buf.iter()) {
+                    *dst = T::from_sample(src.clamp(-1.0, 1.0));
+                }
+            },
+            |_err| {},
+            None,
+        )
+        .map_err(|err| {
+            AudioError::Backend(format!("failed to build virtual output stream: {err}"))
+        })
 }
 
 #[cfg(test)]

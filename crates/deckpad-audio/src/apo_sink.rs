@@ -43,6 +43,8 @@ impl Default for MicControlState {
 pub enum MicInjectionMode {
     /// Streaming live PCM into a Windows APO shared-memory mapping.
     WindowsApo { mapping_name: String },
+    /// Streaming live mic-routed PCM to a secondary playback device (e.g. Wave Link / VB-Cable).
+    VirtualOutput { device_name: String },
     /// APO unavailable or non-Windows target; continuing with CPAL/WASAPI fallback.
     FallbackCpal { reason: String },
     /// Microphone injection disabled.
@@ -52,6 +54,10 @@ pub enum MicInjectionMode {
 impl MicInjectionMode {
     pub fn is_apo(&self) -> bool {
         matches!(self, Self::WindowsApo { .. })
+    }
+
+    pub fn is_virtual_output(&self) -> bool {
+        matches!(self, Self::VirtualOutput { .. })
     }
 }
 

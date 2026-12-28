@@ -1283,12 +1283,13 @@ impl DeckPadApp {
         }
     }
 
-    /// Send the selected microphone and speaker devices to the daemon (`SetAudioDevices`).
+    /// Send the selected microphone, speaker, and optional virtual mic output devices to the daemon (`SetAudioDevices`).
     pub fn apply_audio_devices(&mut self) -> bool {
         let input = self.config.audio.input_device.clone();
         let output = self.config.audio.output_device.clone();
+        let mic_output = self.config.audio.mic_output_device.clone();
         if self.ipc.is_connected() {
-            let ok = self.ipc.set_audio_devices(input, output);
+            let ok = self.ipc.set_audio_devices(input, output, mic_output);
             if ok {
                 self.settings_status = "Audio devices applied to deckpad-daemon.".into();
             } else {

@@ -280,10 +280,12 @@ impl IpcClient {
         &mut self,
         input_device: Option<String>,
         output_device: Option<String>,
+        mic_output_device: Option<String>,
     ) -> bool {
         self.ok(DaemonCommand::SetAudioDevices {
             input_device,
             output_device,
+            mic_output_device,
         })
     }
 
@@ -591,7 +593,7 @@ mod tests {
         let mut client = IpcClient::new(missing_endpoint());
         assert!(!client.reconnect());
         assert!(client.list_audio_devices().is_none());
-        assert!(!client.set_audio_devices(Some("Mic".into()), Some("Speakers".into())));
+        assert!(!client.set_audio_devices(Some("Mic".into()), Some("Speakers".into()), None));
         assert!(client.get_config().is_none());
         assert!(!client.update_config(&AppConfig::default()));
         assert!(client.list_physical_decks().is_none());

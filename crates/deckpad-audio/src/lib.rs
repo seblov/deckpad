@@ -20,7 +20,7 @@ pub use apo_sink::{
     render_and_push_to_mic_sink,
 };
 pub use backend::{AudioBackend, AudioDeviceInfo, AudioError, DeviceKind, StubBackend, default_backend};
-pub use cpal_backend::CpalBackend;
+pub use cpal_backend::{CpalBackend, CpalVirtualOutputSink};
 #[cfg(target_os = "linux")]
 pub use linux_pipewire::PipeWireBackend;
 pub use pipewire_graph::{
